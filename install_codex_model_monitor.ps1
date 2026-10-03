@@ -1,5 +1,6 @@
 param(
-    [switch]$StartNow
+    [switch]$StartNow,
+    [string]$PythonwPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,9 +13,12 @@ if (-not (Test-Path -LiteralPath $watchdogPath)) {
     throw "Watchdog script not found: $watchdogPath"
 }
 
-$pythonw = $null
+$pythonw = $PythonwPath
+if ($pythonw -and -not (Test-Path -LiteralPath $pythonw -PathType Leaf)) {
+    throw "Python executable not found: $pythonw"
+}
 $pythonwCommand = Get-Command pythonw.exe -ErrorAction SilentlyContinue
-if ($pythonwCommand) {
+if (-not $pythonw -and $pythonwCommand) {
     $pythonw = $pythonwCommand.Source
 }
 if (-not $pythonw) {
@@ -39,7 +43,7 @@ $shortcut.TargetPath = $pythonw
 $shortcut.Arguments = '"' + $watchdogPath + '"'
 $shortcut.WorkingDirectory = $PSScriptRoot
 $shortcut.WindowStyle = 7
-$shortcut.Description = 'Codex Radar model monitor supervisor (follows Codex lifecycle)'
+$shortcut.Description = 'Codex AA model monitor supervisor (follows Codex lifecycle)'
 $shortcut.Save()
 
 Write-Host "Added startup shortcut: $shortcutPath"

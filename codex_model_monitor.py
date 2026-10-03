@@ -1,9 +1,9 @@
 ﻿#!/usr/bin/env python3
-"""Codex Radar model monitor for Windows.
+"""Artificial Analysis model monitor for Windows.
 
 This is a small, dependency-light desktop overlay.  It polls the public
-Codex Radar metrics endpoint (with the site's published snapshot as a
-fallback), renders five selected model configurations, and tracks the
+Artificial Analysis public model pages without mixing Radar snapshots,
+renders selected model configurations, and tracks the
 visibility/minimized state of the Codex desktop application.
 """
 
@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 
 import tkinter as tk
+from tkinter import messagebox
 
 
 # Optional Windows UI Automation support.  Codex is an Electron application,
@@ -57,30 +58,172 @@ AA_COST_PAGES = {
     ("gpt-6-astra", "low"): ("gpt-6-astra-low", "GPT-6 Astra (low)"),
     ("gpt-6-astra", "medium"): ("gpt-6-astra-medium", "GPT-6 Astra (medium)"),
     ("gpt-6-astra", "high"): ("gpt-6-astra-high", "GPT-6 Astra (high)"),
-    ("gpt-5.6-sol", "max"): ("gpt-5-6-sol", "GPT-5.6 Sol (max)"),
-    ("gpt-5.6-sol", "xhigh"): ("gpt-5-6-sol-xhigh", "GPT-5.6 Sol (xhigh)"),
+    ("gpt-6.1-sol", "low"): ("gpt-6-1-sol-low", "GPT-6.1 Sol (low)"),
+    ("gpt-6.1-sol", "medium"): ("gpt-6-1-sol-medium", "GPT-6.1 Sol (medium)"),
+    ("gpt-6.1-sol", "high"): ("gpt-6-1-sol-high", "GPT-6.1 Sol (high)"),
+    ("gpt-6.1-sol", "max"): ("gpt-6-1-sol", "GPT-6.1 Sol (max)"),
+    ("gpt-6.1-sol", "xhigh"): ("gpt-6-1-sol-xhigh", "GPT-6.1 Sol (xhigh)"),
+    ("gpt-6-luna", "max"): ("gpt-6-luna", "GPT-6 Luna (max)"),
     ("gpt-5.6-luna", "max"): ("gpt-5-6-luna", "GPT-5.6 Luna (max)"),
+    ("gpt-6-sol", "none"): ("gpt-6-sol-non-reasoning", "GPT-6 Sol (Non-reasoning)"),
+    ("gpt-6-sol", "low"): ("gpt-6-sol-low", "GPT-6 Sol (low)"),
+    ("gpt-6-sol", "medium"): ("gpt-6-sol-medium", "GPT-6 Sol (medium)"),
+    ("gpt-6-sol", "high"): ("gpt-6-sol-high", "GPT-6 Sol (high)"),
+    ("gpt-6-sol", "xhigh"): ("gpt-6-sol-xhigh", "GPT-6 Sol (xhigh)"),
+    ("gpt-6-sol", "max"): ("gpt-6-sol", "GPT-6 Sol (max)"),
 }
 
 
 def parse_aa_cost(page: str, slug: str, label: str) -> float:
     """Read only the public structured Cost per Task dataset, exact tier."""
+    flight_cost_pattern = re.compile(
+        r'"intelligenceIndexCostPerTask"\s*:\s*\{\s*"cost"\s*:\s*'
+        r'\{\s*"total"\s*:\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)'
+    )
+    decoder = json.JSONDecoder()
     for attributes, body in re.findall(r"<script([^>]*)>(.*?)</script>", page, re.S):
-        if "application/ld+json" not in attributes:
+        if "application/ld+json" in attributes:
+            try:
+                dataset = json.loads(body)
+            except ValueError:
+                dataset = None
+            if isinstance(dataset, dict) and dataset.get("@type") == "Dataset" and dataset.get("name") == "Cost per Task":
+                for row in dataset.get("data", []):
+                    if row.get("label") != label or row.get("detailsUrl") != "/models/" + slug:
+                        continue
+                    value = row.get("costPerIntelligenceIndexTask")
+                    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                        return float(value)
+
+        # Artificial Analysis now embeds its exact tier cost in public
+        # Next.js Flight data; the adjacent JSON-LD Dataset is metadata-only.
+        if label not in page or slug not in page:
             continue
+        cursor = 0
+        marker = "self.__next_f.push("
+        while True:
+            push_at = body.find(marker, cursor)
+            if push_at < 0:
+                break
+            start = push_at + len(marker)
+            try:
+                payload, end = decoder.raw_decode(body, start)
+            except ValueError:
+                cursor = start + 1
+                continue
+            cursor = end
+            if not isinstance(payload, list):
+                continue
+            for fragment in payload:
+                if not isinstance(fragment, str):
+                    continue
+                match = flight_cost_pattern.search(fragment)
+                if match:
+                    value = float(match.group(1))
+                    if math.isfinite(value) and value >= 0:
+                        return value
+    raise ValueError("AA 未提供该档位的任务成本")
+
+
+def parse_aa_metrics(page: str, slug: str, label: str, model: str, effort: str) -> Metric:
+    """Read AA's page-selected model, never a neighbouring comparison model.
+
+    AA publishes the weighted decode duration in seconds in its Flight model
+    object; its public minutes chart divides this value by 60.  This excludes
+    time to first token and overhead and is not Codex task wall-clock time.
+    """
+    decoder = json.JSONDecoder()
+    fragments: list[str] = []
+    marker = "self.__next_f.push("
+    for _attributes, body in re.findall(r"<script([^>]*)>(.*?)</script>", page, re.S):
+        cursor = 0
+        while True:
+            push_at = body.find(marker, cursor)
+            if push_at < 0:
+                break
+            start = push_at + len(marker)
+            try:
+                payload, cursor = decoder.raw_decode(body, start)
+            except ValueError:
+                cursor = start + 1
+                continue
+            if isinstance(payload, list) and len(payload) >= 2 and payload[0] == 1:
+                fragments.extend(part for part in payload[1:] if isinstance(part, str))
+
+    def number(value: Any) -> float | None:
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            return float(value)
+        return None
+
+    # Restrict the search to the actual selected model prop.  Model dropdowns
+    # contain other exact slugs, so matching a slug anywhere in the page is unsafe.
+    flight_text = "".join(fragments)
+    for match in re.finditer(r'"currentModel"\s*:\s*', flight_text):
         try:
-            dataset = json.loads(body)
+            row, _end = decoder.raw_decode(flight_text, match.end())
         except ValueError:
             continue
-        if not isinstance(dataset, dict) or dataset.get("@type") != "Dataset" or dataset.get("name") != "Cost per Task":
+        if not isinstance(row, dict) or row.get("slug") != slug:
             continue
-        for row in dataset.get("data", []):
-            if row.get("label") != label or row.get("detailsUrl") != "/models/" + slug:
-                continue
-            value = row.get("costPerIntelligenceIndexTask")
-            if type(value) in (int, float) and math.isfinite(value) and value >= 0:
-                return float(value)
-    raise ValueError("AA 未提供该档位的任务成本")
+        # AA display labels may change capitalization without changing the
+        # actual model. Only this presentation field is case-insensitive;
+        # slug, release identity, and reasoning tier remain exact below.
+        name = row.get("name")
+        if not isinstance(name, str) or name.strip().casefold() != label.strip().casefold():
+            continue
+        release = row.get("release")
+        tier = row.get("effort")
+        aa_release = {"gpt-5.6-luna": "gpt-5-6-luna", "gpt-6.1-sol": "gpt-6-1-sol"}.get(model, model)
+        if not isinstance(release, dict) or release.get("slug") != aa_release:
+            continue
+        non_reasoning = (model == "gpt-6-sol" and effort == "none"
+                         and slug == "gpt-6-sol-non-reasoning" and tier is None)
+        if not non_reasoning and (not isinstance(tier, dict) or tier.get("slug") != effort):
+            continue
+        cost_data = row.get("intelligenceIndexCostPerTask")
+        cost_parts = cost_data.get("cost") if isinstance(cost_data, dict) else None
+        cost = number(cost_parts.get("total")) if isinstance(cost_parts, dict) else None
+        seconds = number(row.get("intelligenceIndexTimePerTask"))
+        iq = number(row.get("intelligenceIndex"))
+        tone = next((spec[3] for spec in MODEL_SPECS if spec[:2] == (model, effort)), "neutral")
+        return Metric(model=model, effort=effort, label=label, tone=tone,
+                      iq=iq, cost=cost, minutes=seconds / 60 if seconds is not None else None,
+                      source="aa", estimated=row.get("intelligenceIndexIsEstimated") is True)
+    raise ValueError("AA 页面未提供身份及推理档位完全匹配的模型数据")
+
+
+def fetch_aa_metrics() -> FetchResult:
+    """Fetch public AA model pages only, preserving partial availability."""
+    def fetch(item):
+        key, (slug, label) = item
+        for attempt in range(2):
+            try:
+                request = urllib.request.Request("https://artificialanalysis.ai/models/" + slug,
+                                                 headers={"User-Agent": "CodexModelMonitor/1.0",
+                                                          "Cache-Control": "no-cache", "Pragma": "no-cache"})
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    final_url = response.geturl().split("?", 1)[0].rstrip("/")
+                    if final_url != "https://artificialanalysis.ai/models/" + slug:
+                        raise ValueError("AA 模型页面重定向不匹配")
+                    page = response.read().decode("utf-8")
+                metric = parse_aa_metrics(page, slug, label, *key)
+                return key, replace(metric, fetched_at=datetime.now(timezone.utc).isoformat()), None
+            except urllib.error.HTTPError as exc:
+                # Missing tiers and explicit HTTP errors are not network EOFs.
+                return key, None, f"{key[0]} {key[1]}: {exc}"
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if attempt == 0:
+                    continue
+                return key, None, f"{key[0]} {key[1]}: {exc}"
+            except Exception as exc:
+                return key, None, f"{key[0]} {key[1]}: {exc}"
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(fetch, AA_COST_PAGES.items()))
+    metrics = {key: metric for key, metric, _error in results if metric is not None}
+    errors = [error for _key, _metric, error in results if error]
+    return FetchResult(metrics=metrics, observed_at=None, fetched_at=datetime.now(timezone.utc),
+                       error="; ".join(errors) if not metrics else None,
+                       metric_errors={key: error for key, _metric, error in results if error})
 
 
 def fetch_aa_costs() -> dict[tuple[str, str], float]:
@@ -116,6 +259,33 @@ RESET_ALERT_COOLDOWN_SECONDS = 24 * 60 * 60
 # Standard cost.  It does not publish a per-model Fast price feed, so the
 # overlay marks this part as an estimate rather than presenting it as a bill.
 FAST_COST_MULTIPLIER = 2.5
+SOL61_MODEL = "gpt-6.1-sol"
+SOL61_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+SOL61_INFO = (
+    "GPT-6.1 Sol\n"
+    "推理档位：low / medium（默认）/ high / xhigh / max\n"
+    "上下文：1,050,000 tokens；最大输出：128,000 tokens\n"
+    "知识截止：2026-04-30\n\n"
+    "官方 API 标准价格（美元 / 每百万 tokens）：\n"
+    "输入 $2；缓存输入 $0.10；缓存写入 $2.50；输出 $10\n"
+    "输入超过 272K：输入 $4；缓存输入 $0.20；缓存写入 $5；输出 $15\n"
+    "Fast 为标准价格的 2 倍；Batch/Flex 为标准价格的一半。\n\n"
+    "任务均价、智力和耗时等待对应 GPT-6.1 Sol 的公开评测，\n"
+    "不会使用 GPT-6 Sol 的旧结果。每 10 分钟检查新数据。\n\n"
+    "来源：https://developers.openai.com/api/docs/models/gpt-6.1-sol"
+)
+
+
+def fast_cost_multiplier(model: str) -> float:
+    return 2.0 if model == SOL61_MODEL else FAST_COST_MULTIPLIER
+
+# Require a modest sample count before presenting third-party IQ as a score.
+# Duration averages remain visible at lower counts, with the sample count shown
+# so users can judge how tentative those measurements are.
+MIN_METRIC_SAMPLE_COUNT = 10
+# Codex Radar IQ is a third-party aggregate, not an OpenAI score. Display it
+# after the sample threshold and keep the count visible for context.
+HIDE_THIRD_PARTY_IQ_MODELS = frozenset()
 DEFAULT_REFRESH_MS = 10 * 60 * 1000
 WINDOW_POLL_MS = 160
 HOTKEY_POLL_MS = 180
@@ -133,6 +303,9 @@ SETTINGS_VERSION = 1
 SETTINGS_DIR_NAME = "CodexModelMonitor"
 SETTINGS_FILE_NAME = "settings.json"
 MAX_MANUAL_OFFSET = 100_000
+LEGACY_MODEL_ID_MIGRATIONS = {
+    "gpt-5.6-sol": "gpt-6.1-sol",
+}
 
 
 def _settings_file_path() -> str:
@@ -144,16 +317,25 @@ def _settings_file_path() -> str:
     return os.path.join(base, SETTINGS_DIR_NAME, SETTINGS_FILE_NAME)
 
 MODEL_SPECS = (
-    ("gpt-5.6-sol", "ultra", "Sol ultra", "gold"),
-    ("gpt-5.6-sol", "max", "Sol max", "gold"),
-    ("gpt-5.6-sol", "xhigh", "Sol xhigh", "gold"),
-    ("gpt-5.6-luna", "max", "Luna max", "neutral"),
+    ("gpt-6.1-sol", "low", "GPT-6.1 Sol low", "gold"),
+    ("gpt-6.1-sol", "medium", "GPT-6.1 Sol medium", "gold"),
+    ("gpt-6.1-sol", "high", "GPT-6.1 Sol high", "gold"),
+    ("gpt-6.1-sol", "max", "GPT-6.1 Sol max", "gold"),
+    ("gpt-6.1-sol", "xhigh", "GPT-6.1 Sol xhigh", "gold"),
+    ("gpt-6-luna", "max", "GPT-6 Luna max", "neutral"),
     ("gpt-6-astra", "low", "Astra low", "purple"),
     ("gpt-6-astra", "medium", "Astra medium", "purple"),
     ("gpt-6-astra", "high", "Astra high", "purple"),
     ("gpt-6-astra", "xhigh", "Astra xhigh", "purple"),
     ("gpt-6-astra", "max", "Astra max", "purple"),
     ("gpt-6-astra", "ultra", "Astra ultra", "purple"),
+    ("gpt-5.6-luna", "max", "GPT-5.6 Luna max", "neutral"),
+    ("gpt-6-sol", "none", "GPT-6 Sol none", "gold"),
+    ("gpt-6-sol", "low", "GPT-6 Sol low", "gold"),
+    ("gpt-6-sol", "medium", "GPT-6 Sol medium", "gold"),
+    ("gpt-6-sol", "high", "GPT-6 Sol high", "gold"),
+    ("gpt-6-sol", "xhigh", "GPT-6 Sol xhigh", "gold"),
+    ("gpt-6-sol", "max", "GPT-6 Sol max", "gold"),
 )
 
 COLORS = {
@@ -192,6 +374,8 @@ class Metric:
     observed_at: str | None = None
     stale: bool = False
     estimated: bool = False
+    source: str = "radar"
+    fetched_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -225,6 +409,90 @@ class FetchResult:
     reset_forecast: ResetForecast | None = None
     reset_error: str | None = None
     aa_costs: dict[tuple[str, str], float] | None = None
+    metric_errors: dict[tuple[str, str], str] | None = None
+
+
+def metric_has_sufficient_samples(metric: Metric | None) -> bool:
+    """Whether the Radar aggregate has enough tasks to show a third-party IQ score."""
+    return metric is not None and (metric.source == "aa" or (metric.samples is not None and metric.samples >= MIN_METRIC_SAMPLE_COUNT))
+
+
+def is_iq_score_displayable(metric: Metric | None) -> bool:
+    """Whether a third-party IQ aggregate is allowed on a model card."""
+    return (
+        metric is not None
+        and metric.model not in HIDE_THIRD_PARTY_IQ_MODELS
+        and metric.iq is not None
+        and metric_has_sufficient_samples(metric)
+    )
+
+
+def order_cards_by_visible_iq(
+    cards: list[Any],
+    iq_by_card: dict[Any, float | None],
+    original_order: dict[tuple[str, str], int],
+) -> list[Any]:
+    """Rank visible scores while keeping score-hidden models in fixed slots."""
+    pinned: dict[int, Any] = {}
+    rankable: list[Any] = []
+    source_order = sorted(
+        cards,
+        key=lambda card: original_order[(card.model, card.effort)],
+    )
+    for slot, card in enumerate(source_order):
+        if card.model in HIDE_THIRD_PARTY_IQ_MODELS:
+            pinned[slot] = card
+        else:
+            rankable.append(card)
+
+    rankable.sort(
+        key=lambda card: (
+            iq_by_card[card] is None,
+            -(iq_by_card[card] or 0.0),
+            original_order[(card.model, card.effort)],
+        )
+    )
+    ranked_iter = iter(rankable)
+    ordered: list[Any] = []
+    for slot in range(len(cards)):
+        ordered.append(pinned[slot] if slot in pinned else next(ranked_iter))
+    return ordered
+
+
+def radar_sample_count(item: dict[str, Any]) -> int | None:
+    """Read the aggregate's total count, never its rolling 24-hour run count."""
+    for key in ("total", "sample_count", "runs_total"):
+        value = _int(item.get(key))
+        if value is not None and value >= 0:
+            return value
+    return None
+
+
+def parse_radar_metrics(points: list[Any], observed_at: str | None = None) -> dict[tuple[str, str], Metric]:
+    """Normalize Codex Radar rows without treating recent activity as sample size."""
+    metrics: dict[tuple[str, str], Metric] = {}
+    for item in points:
+        if not isinstance(item, dict):
+            continue
+        model = str(item.get("model") or item.get("model_id") or "").strip().lower()
+        effort = str(item.get("effort") or item.get("reasoning_effort") or "").strip().lower()
+        if not model or not effort:
+            continue
+        iq_value = item.get("iq") if item.get("iq") is not None else item.get("score")
+        price_value = item.get("average_price_usd") if item.get("average_price_usd") is not None else item.get("cost_usd")
+        minutes_value = item.get("average_minutes") if item.get("average_minutes") is not None else item.get("minutes")
+        metrics[(model, effort)] = Metric(
+            model=model,
+            effort=effort,
+            label="",
+            tone="neutral",
+            iq=_num(iq_value),
+            cost=_num(price_value),
+            minutes=_num(minutes_value),
+            samples=radar_sample_count(item),
+            observed_at=str(item.get("source_updated_at") or observed_at or "") or None,
+        )
+    return metrics
 
 
 class Win32:
@@ -505,7 +773,10 @@ class CodexUIA:
         element = self._find_wait(
             lambda item: self._type(item) == button_type
             and self._is_visible(item)
-            and self._name(item).startswith(("GPT-6 Astra", "GPT-5.6 ", "5.6 ", "6 Astra", "6.0 Astra"))
+            and self._name(item).startswith((
+                "GPT-6 Astra", "GPT-6.1 Sol", "GPT-6 Luna",
+                "GPT-5.6 ", "5.6 ", "6 Astra", "6.1 Sol", "6 Luna", "6.0 Astra",
+            ))
         )
         if element is None:
             raise RuntimeError("未找到 Codex 模型按钮")
@@ -553,15 +824,17 @@ class CodexUIA:
         if self._name(self._button()).startswith("GPT-"):
             return self._switch_current_model(model, effort)
         model_names = {
-            "gpt-5.6-sol": "5.6 Sol",
-            "gpt-5.6-luna": "5.6 Luna",
+            "gpt-6.1-sol": "6.1 Sol",
+            "gpt-6-luna": "6 Luna",
             "gpt-6-astra": "6 Astra",
         }
         effort_names = {
-            ("gpt-5.6-sol", "high"): "高",
-            ("gpt-5.6-sol", "xhigh"): "极高",
-            ("gpt-5.6-sol", "max"): "最高",
-            ("gpt-5.6-luna", "max"): "最高",
+            ("gpt-6.1-sol", "low"): "低",
+            ("gpt-6.1-sol", "medium"): "中",
+            ("gpt-6.1-sol", "high"): "高",
+            ("gpt-6.1-sol", "xhigh"): "极高",
+            ("gpt-6.1-sol", "max"): "最高",
+            ("gpt-6-luna", "max"): "最高",
             ("gpt-6-astra", "low"): "低",
             ("gpt-6-astra", "medium"): "中",
             ("gpt-6-astra", "high"): "高",
@@ -643,20 +916,25 @@ class CodexUIA:
 
     def switch_sol(self, effort: str) -> tuple[str, str]:
         """Backward-compatible adapter used by older launchers/tests."""
-        return self.switch_model("gpt-5.6-sol", effort)
+        return self.switch_model("gpt-6.1-sol", effort)
 
     def switch_speed(self, fast: bool) -> str:
         """Select Fast or Standard without touching model/reasoning effort."""
         if self._name(self._button()).startswith("GPT-"):
             self._expand(self._button())
-            checkbox = self._find_wait(lambda e: self._type(e) == 50002 and self._name(e) == "启用快速模式")
+            checkbox = self._speed_checkbox()
             if checkbox is None:
                 raise RuntimeError("未找到快速模式复选框")
             toggle = checkbox.GetCurrentPattern(_UIA.UIA_TogglePatternId).QueryInterface(_UIA.IUIAutomationTogglePattern)
-            if int(toggle.CurrentToggleState) != int(fast):
+            # The accessible name describes the next action. Checked means
+            # Fast even when the label changes to 'enable standard mode'.
+            desired = int(fast)
+            if int(toggle.CurrentToggleState) != desired:
                 toggle.Toggle()
                 time.sleep(0.25)
-            if int(toggle.CurrentToggleState) != int(fast):
+            checkbox = self._speed_checkbox()
+            toggle = checkbox.GetCurrentPattern(_UIA.UIA_TogglePatternId).QueryInterface(_UIA.IUIAutomationTogglePattern)
+            if int(toggle.CurrentToggleState) != desired:
                 raise RuntimeError("快速模式校验失败")
             Win32.escape()
             return "快速" if fast else "标准"
@@ -689,14 +967,26 @@ class CodexUIA:
             raise RuntimeError(f"Codex 实际速度为“{final_speed}”，不是“{expected}”")
         return final_speed
 
+    def _speed_checkbox(self) -> Any:
+        checkbox = self._find_wait(lambda e: self._type(e) == 50002
+                                  and self._name(e) in ("启用快速模式", "启用标准模式"))
+        if checkbox is None:
+            raise RuntimeError("未找到速度模式复选框")
+        return checkbox
+
     def _switch_current_model(self, model: str, effort: str) -> tuple[str, str]:
-        names = {"gpt-6-astra": "GPT-6 Astra", "gpt-5.6-sol": "GPT-5.6 Sol", "gpt-5.6-luna": "GPT-5.6 Luna"}
+        names = {"gpt-6-astra": "GPT-6 Astra", "gpt-6.1-sol": "GPT-6.1 Sol", "gpt-6-luna": "GPT-6 Luna"}
         tiers = ("low", "medium", "high", "xhigh", "max", "ultra")
         labels = ("低", "中", "高", "极高", "最高", "超高")
         target = names[model]
         index = tiers.index(effort) + 1
         self._expand(self._button())
-        self._invoke(self._menu_item("Select model"))
+        selector = self._find_wait(lambda e: self._type(e) == 50011
+                                   and self._name(e) in ("Select model", "选择模型")
+                                   and self._is_visible(e))
+        if selector is None:
+            raise RuntimeError("未找到选择模型菜单")
+        self._invoke(selector)
         radio = self._find_wait(lambda e: self._type(e) == 50013 and self._name(e) == target)
         if radio is None:
             raise RuntimeError(f"未找到模型：{target}")
@@ -731,9 +1021,11 @@ class CodexUIA:
                     self._expand(self._button())
         if position()[0] != index:
             raise RuntimeError("模型强度切换校验失败")
-        checkbox = self._find_wait(lambda e: self._type(e) == 50002 and self._name(e) == "启用快速模式")
+        checkbox = self._speed_checkbox()
         toggle = checkbox.GetCurrentPattern(_UIA.UIA_TogglePatternId).QueryInterface(_UIA.IUIAutomationTogglePattern)
-        speed = "快速" if int(toggle.CurrentToggleState) else "标准"
+        checked = bool(toggle.CurrentToggleState)
+        fast = checked
+        speed = "快速" if fast else "标准"
         Win32.escape()
         time.sleep(0.2)
         if not self._name(self._button()).startswith(target + " "):
@@ -902,26 +1194,7 @@ def fetch_metrics(api_url: str) -> FetchResult:
         return FetchResult({}, None, fetched_at, "接口缺少 points 数据")
 
     observed_at = payload.get("source_updated_at")
-    metrics: dict[tuple[str, str], Metric] = {}
-    for item in raw_points:
-        if not isinstance(item, dict):
-            continue
-        model = str(item.get("model") or item.get("model_id") or "").strip().lower()
-        effort = str(item.get("effort") or item.get("reasoning_effort") or "").strip().lower()
-        if not model or not effort:
-            continue
-        metrics[(model, effort)] = Metric(
-            model=model,
-            effort=effort,
-            label="",
-            tone="neutral",
-            iq=_num(item.get("iq") or item.get("score")),
-            cost=_num(item.get("average_price_usd") or item.get("cost_usd")),
-            minutes=_num(item.get("average_minutes") or item.get("minutes")),
-            samples=_int(item.get("runs_24h") or item.get("sample_count")),
-            observed_at=str(item.get("source_updated_at") or observed_at or "") or None,
-        )
-
+    metrics = parse_radar_metrics(raw_points, str(observed_at) if observed_at else None)
     return FetchResult(metrics, str(observed_at) if observed_at else None, fetched_at, None, used_fallback)
 
 
@@ -1186,6 +1459,7 @@ class ModelCard(tk.Frame):
         self._on_click = on_click
         self._on_speed_click = on_speed_click
         self._fast_enabled = False
+        self._compact = False
         self._aa_cost: float | None = None
         self._standard_metric: Metric | None = None
         self._fast_metric: Metric | None = None
@@ -1225,6 +1499,7 @@ class ModelCard(tk.Frame):
         self.samples_var = tk.StringVar(value="—")
         self.cost_var = tk.StringVar(value="$—")
         self.time_var = tk.StringVar(value="—")
+        self.benchmark_time_var = tk.StringVar(value="")
 
         self.label_widget = tk.Label(
             body,
@@ -1307,6 +1582,11 @@ class ModelCard(tk.Frame):
             anchor="e",
         )
         self.time_widget.pack(fill="x", pady=(4, 0))
+        self.benchmark_time_widget = tk.Label(
+            body, textvariable=self.benchmark_time_var, bg=self._background,
+            fg=COLORS["muted"], font=("Segoe UI", -9), anchor="w", padx=0, pady=0,
+        )
+        self.benchmark_time_widget.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 0))
 
         if on_click is not None:
             self._bind_click_recursive(self)
@@ -1372,35 +1652,64 @@ class ModelCard(tk.Frame):
         self._refresh_display()
 
     def _refresh_display(self) -> None:
-        self.cost_caption.configure(text="AA快估/题" if self._fast_enabled else "AA均价/题")
-        rate = self._aa_cost
-        multiplier = FAST_COST_MULTIPLIER if self._fast_enabled else 1.0
-        self.cost_var.set(("≈" if self._fast_enabled else "") + f"${rate * multiplier:.2f}" if rate is not None
-                          else "暂无" if (self.model, self.effort) not in AA_COST_PAGES else "获取失败")
+        self.cost_caption.configure(text="AA成本/题")
         standard = self._standard_metric
+        # Source timestamps are retained internally but not shown in the UI.
+        self.benchmark_time_var.set("")
+        self.benchmark_time_widget.grid_remove()
+        rate = None if self._fast_enabled and standard is not None and standard.source == "aa" else self._aa_cost
+        multiplier = fast_cost_multiplier(self.model) if self._fast_enabled else 1.0
+        self.cost_var.set(("≈" if self._fast_enabled else "") + f"${rate * multiplier:.2f}" if rate is not None
+                          else "$—")
         if standard is None:
             self.iq_var.set("—")
-            self.samples_var.set("快速无实测" if self._fast_enabled else "无数据")
             self.time_var.set("—")
+            self._refresh_sample_indicator()
             return
-        # IQ is the standard benchmark score and remains the same when the
-        # speed mode changes.  Fast Radar supplies timing, not a new IQ score.
-        self.iq_var.set("—" if standard.iq is None else f"{standard.iq:.1f}")
+        # AA's published Intelligence Index is not a Radar IQ aggregate.
+        # Legacy Radar helper behavior remains sample-gated for regression tests.
+        self.iq_var.set(("≈" if standard.estimated else "") + f"{standard.iq:.1f}" if is_iq_score_displayable(standard) else "—")
         if self._fast_enabled:
             metric = self._fast_metric
             if metric is None:
-                self.samples_var.set("快速无实测")
                 self.time_var.set("—")
+                self._refresh_sample_indicator("快速无实测")
                 return
-            self.samples_var.set("快速估算" if metric.estimated else "快速")
             self.time_var.set("—" if metric.minutes is None else f"≈{metric.minutes:.1f} 分" if metric.estimated else f"{metric.minutes:.0f} 分钟")
+            self._refresh_sample_indicator("快速估算" if metric.estimated else "快速")
         else:
             metric = self._standard_metric
-            self.samples_var.set("—" if metric.samples is None else f"{metric.samples}")
-            self.time_var.set("—" if metric.minutes is None else f"{metric.minutes:.0f} 分钟")
+            self.time_var.set("—" if metric.minutes is None else f"{metric.minutes:.1f} 分钟")
+            self._refresh_sample_indicator()
+
+    def _refresh_sample_indicator(self, fast_label: str | None = None) -> None:
+        standard = self._standard_metric
+        below_iq_threshold = standard is not None and not metric_has_sufficient_samples(standard)
+        if standard is None:
+            self.samples_var.set(fast_label or ("快速无实测" if self._fast_enabled else "无数据"))
+        elif standard.source == "aa":
+            self.samples_var.set(("AA" if not self._fast_enabled else "AA·标准") + ("*" if standard.stale else ""))
+        elif standard.samples is None:
+            self.samples_var.set("样本数未知")
+        else:
+            self.samples_var.set(f"N={standard.samples}")
+        self.samples_widget.configure(fg=COLORS["warn"] if below_iq_threshold or (standard is not None and standard.stale) else COLORS["muted"])
+        if self._compact:
+            self.label_widget.grid_configure(column=0, columnspan=1, sticky="w", padx=0)
+            self.samples_widget.grid()
+            self.samples_widget.grid_configure(row=0, column=1, sticky="e")
+            self.label_widget.configure(font=("Segoe UI Semibold", -10))
+            self.samples_widget.configure(font=("Segoe UI", -9, "bold"))
+        else:
+            self.label_widget.grid_configure(column=0, columnspan=1, sticky="w", padx=0)
+            self.samples_widget.grid()
+            self.samples_widget.grid_configure(row=0, column=1, sticky="e")
+            self.label_widget.configure(font=("Segoe UI Semibold", -13))
+            self.samples_widget.configure(font=("Segoe UI", -13, "bold"))
 
     def set_size(self, width: int, height: int, scale: float) -> None:
         compact = width < 232
+        self._compact = compact
         side_width = 62
         self.configure(width=width, height=height)
         self._top.configure(height=max(3, round(4 * scale)))
@@ -1415,13 +1724,17 @@ class ModelCard(tk.Frame):
         self.side.grid_configure(padx=(max(3, round(4 * scale)), 0))
         self.cost_caption.pack_configure(pady=0)
         label_text = self._label_text
+        if compact and self.model in {SOL61_MODEL, "gpt-6-sol", "gpt-5.6-luna"}:
+            label_text = label_text.removeprefix("GPT-")
         self.label_var.set(label_text)
         if compact:
-            # Give the full title the complete card width.  The sample count
-            # is secondary information and is hidden only in compact modes;
-            # IQ, cost, duration and the exact model name stay visible.
-            self.label_widget.grid_configure(column=0, columnspan=2, sticky="ew", padx=(0, 18))
-            self.samples_widget.grid_remove()
+            # Keep the sample badge visible beside the model name in compact
+            # layouts so every third-party score has context.
+            self.label_widget.grid_configure(column=0, columnspan=1, sticky="w", padx=0)
+            self.samples_widget.grid()
+            self.samples_widget.grid_configure(row=0, column=1, sticky="e")
+            self.samples_widget.configure(font=("Segoe UI", -9, "bold"))
+            self.label_widget.configure(font=("Segoe UI Semibold", -10))
         else:
             self.label_widget.grid_configure(column=0, columnspan=1, sticky="w", padx=0)
             self.samples_widget.grid()
@@ -1430,13 +1743,13 @@ class ModelCard(tk.Frame):
             # Negative Tk font sizes are pixels, not points.  Compact cards
             # have fixed pixel widths, so pixel fonts prevent Windows display
             # scaling from making their contents overflow each card.
-            font=("Segoe UI Semibold", -13),
+            font=("Segoe UI Semibold", -10 if compact else -13),
             wraplength=max(100, width - 34) if compact else max(92, width - side_width - 16),
             height=1,
             justify="left",
             anchor="w",
         )
-        self.samples_widget.configure(font=("Segoe UI", -13, "bold"))
+        self.samples_widget.configure(font=("Segoe UI", -9 if compact else -13, "bold"))
         speed_size = max(18, round(20 * scale))
         self.speed_button.configure(width=speed_size, height=speed_size)
         self.iq_widget.configure(
@@ -1455,6 +1768,8 @@ class ModelCard(tk.Frame):
             anchor="e",
         )
         self.time_widget.pack_configure(pady=(0, 0))
+        self.benchmark_time_widget.configure(font=("Segoe UI", -9 if compact else -10))
+        self._refresh_display()
 
 
 class OverlayApp:
@@ -1520,6 +1835,7 @@ class OverlayApp:
         # _build_ui() calls _apply_size() once to size the initial widgets.
         # Do not let that construction pass overwrite the values just loaded.
         self._settings_persistence_ready = True
+        self._save_persisted_state()
 
         self.root.bind("<Button-3>", self._context_menu, add="+")
         self.root.bind("<Escape>", lambda _event: self.user_hide(), add="+")
@@ -1528,9 +1844,11 @@ class OverlayApp:
         self._start_hotkey_thread()
 
         self.root.withdraw()
+        # Dispatch a fresh fetch during initialization, before any window
+        # polling callbacks. Watchdog restarts follow the exact same path.
+        self._schedule_fetch()
         self.root.after(0, self._poll_codex)
         self.root.after(0, self._consume_fetch_results)
-        self.root.after(0, self._schedule_fetch)
         self.root.after(HOTKEY_POLL_MS, self._poll_hotkey)
 
     @staticmethod
@@ -1563,7 +1881,17 @@ class OverlayApp:
         orientation_value = payload.get("layout_orientation", payload.get("orientation"))
         selected = payload.get("selected_models")
         if isinstance(selected, list):
-            valid = self._selected_models.intersection(x for x in selected if isinstance(x, str))
+            migrated_selected: set[str] = set()
+            for item in selected:
+                if not isinstance(item, str):
+                    continue
+                model, separator, effort = item.partition("/")
+                if separator:
+                    model = LEGACY_MODEL_ID_MIGRATIONS.get(model, model)
+                    migrated_selected.add(f"{model}/{effort}")
+            valid = self._selected_models.intersection(migrated_selected)
+            if any(isinstance(item, str) and item.partition("/")[0] == "gpt-5.6-sol" for item in selected):
+                valid.update(f"{SOL61_MODEL}/{effort}" for effort in SOL61_EFFORTS)
             if valid:
                 self._selected_models = valid
         if isinstance(orientation_value, str) and orientation_value in {"horizontal", "vertical"}:
@@ -1664,7 +1992,7 @@ class OverlayApp:
             model, effort, _label, _tone = spec
             speed_callback = lambda enabled, model=model, effort=effort: self.switch_speed(model, effort, enabled)
             card = ModelCard(cards, spec, None, speed_callback)
-            if model in {"gpt-5.6-sol", "gpt-5.6-luna", "gpt-6-astra"}:
+            if model in {"gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"}:
                 # The card callback reads the lightning state at click time,
                 # so a normal card click follows the currently displayed mode.
                 card._on_click = lambda card=card: self.switch_codex(
@@ -1832,14 +2160,14 @@ class OverlayApp:
         tk.Label(
             window,
             text=(
-                "AA均价/题：Artificial Analysis Intelligence Index 每题加权美元成本；"
-                "包含输入、缓存、推理和回答用量的测评成本，不是你的账单。\n"
-                "来源：artificialanalysis.ai 模型页公开结构化 Cost per Task 数据，每10分钟抓取。"
-                "Sol/Astra ultra 暂无 AA 同口径价格；不以 max 代替。\n"
-                "闪电价格为普通价 ×2.5 的估算，并非 AA 快速模式实测。\n"
-                "Astra 快速耗时按客户端 2x speed 提示估算为普通耗时的一半；"
-                "不是整项任务耗时保证。其他模型沿用雷达耗时比值。\n"
-                "智力/分钟仍来自 Codex Radar，与 AA 价格不是同一套测试。\n\n"
+                "全部模型指标来自 Artificial Analysis 公开模型页，每10分钟抓取。\n"
+                "AA智力指数：第三方基准指数，不是 IQ，也不是 OpenAI 官方评分；与原 Radar 分数不可直接比较。\n"
+                "AA成本/题：Intelligence Index 每题加权美元成本，不是你的实际账单。\n"
+                "分钟：AA 每题加权解码时间，不含首 token 等待和其他开销，不是 Codex 整项任务耗时。\n"
+                "只读取精确模型和推理档位；AA 未提供的指标显示 —，不使用 Radar 或其他档位补值。\n"
+                "闪电模式没有 AA 独立实测成本和时间，显示 —；智力指数仍标注 AA·标准。\n"
+                "抓取时间不等于评测日期；AA 未公开日期时不会编造更新时间。\n\n"
+                "AA* 表示本轮抓取失败、保留上次 AA 值；404 未发布档位不以其他模型补值。\n\n"
                 f"飞书告警：{_feishu_configuration_status()}\n"
                 "重置源：codexreset.org；源检查超过2小时或解析失败不触发告警。\n"
                 "由 Hermes 发送到已配置的 Feishu 主页；"
@@ -1950,17 +2278,44 @@ class OverlayApp:
         window.title("选择显示的模型")
         window.configure(bg=COLORS["panel"])
         window.transient(self.root)
+        window.resizable(True, True)
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(0, weight=1)
+        # The choice list may grow or use high-DPI checkbox indicators.
+        # Keep save controls outside its scrollable viewport.
+        list_frame = tk.Frame(window, bg=COLORS["panel"])
+        list_frame.grid(row=0, column=0, sticky="nsew", padx=8, pady=(8, 0))
+        list_frame.grid_columnconfigure(0, weight=1)
+        list_frame.grid_rowconfigure(0, weight=1)
+        canvas = tk.Canvas(list_frame, bg=COLORS["panel"], highlightthickness=0)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar = tk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        options = tk.Frame(canvas, bg=COLORS["panel"])
+        option_item = canvas.create_window((0, 0), window=options, anchor="nw")
+        options.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(option_item, width=max(event.width, options.winfo_reqwidth())))
+        def scroll_choices(event):
+            canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+            return "break"
+        canvas.bind("<MouseWheel>", scroll_choices)
         choices = {}
         for index, (model, effort, label, _tone) in enumerate(MODEL_SPECS):
             key = f"{model}/{effort}"
             value = tk.BooleanVar(value=key in self._selected_models)
             choices[key] = value
-            tk.Checkbutton(window, text=label, variable=value, bg=COLORS["panel"],
+            checkbox = tk.Checkbutton(options, text=label, variable=value, bg=COLORS["panel"],
                            fg=COLORS["text"], selectcolor=COLORS["panel_alt"],
-                           font=("Segoe UI", -14)).grid(row=index // 2, column=index % 2, sticky="w", padx=12, pady=4)
+                           font=("Segoe UI", -14))
+            checkbox.grid(row=index // 2, column=index % 2, sticky="w", padx=12, pady=4)
+            checkbox.bind("<MouseWheel>", scroll_choices)
+        controls = tk.Frame(window, bg=COLORS["panel"])
+        controls.grid(row=1, column=0, sticky="ew", padx=10, pady=8)
+        controls.grid_columnconfigure(0, weight=1)
         note = tk.StringVar(value="至少选择一个；应用后自动保存，仍按智力降序排列。")
-        tk.Label(window, textvariable=note, bg=COLORS["panel"], fg=COLORS["muted"],
-                 wraplength=340).grid(row=6, column=0, columnspan=2, padx=10, pady=8)
+        tk.Label(controls, textvariable=note, bg=COLORS["panel"], fg=COLORS["muted"],
+                 font=("Segoe UI", -12), wraplength=500).grid(row=0, column=0, sticky="w", pady=(0, 8))
         def apply():
             selected = {key for key, value in choices.items() if value.get()}
             if not selected:
@@ -1969,7 +2324,13 @@ class OverlayApp:
             self._selected_models = selected
             self._apply_size(self._size_preset)
             window.destroy()
-        tk.Button(window, text="应用并保存", command=apply).grid(row=7, column=0, columnspan=2, pady=10)
+        tk.Button(controls, text="应用并保存", command=apply,
+                  font=("Segoe UI Semibold", -14), padx=18, pady=6).grid(row=1, column=0, sticky="e")
+        window.update_idletasks()
+        width = max(560, options.winfo_reqwidth() + 52)
+        height = min(760, max(480, options.winfo_reqheight() + controls.winfo_reqheight() + 48))
+        window.minsize(min(width, 520), 260)
+        window.geometry(f"{width}x{height}")
 
     def _apply_footer_layout(self, footer_font_size: int) -> None:
         """Lay out footer controls without allowing narrow vertical cards to overlap."""
@@ -2062,6 +2423,7 @@ class OverlayApp:
 
     def _context_menu(self, event: tk.Event) -> None:
         menu = tk.Menu(self.root, tearoff=False, bg=COLORS["panel"], fg=COLORS["text"], activebackground=COLORS["border"], activeforeground=COLORS["text"])
+        menu.add_command(label="GPT-6.1 Sol 官方信息", command=lambda: messagebox.showinfo("GPT-6.1 Sol", SOL61_INFO, parent=self.root))
         menu.add_command(label="立即刷新", command=self.refresh_now)
         menu.add_command(label="隐藏监控", command=self.user_hide)
         menu.add_separator()
@@ -2242,12 +2604,12 @@ class OverlayApp:
 
     def switch_codex(self, model: str, effort: str, fast: bool = False) -> None:
         """Request a model/effort and optional speed change from a card."""
-        if model not in {"gpt-5.6-sol", "gpt-5.6-luna", "gpt-6-astra"}:
+        if model not in {"gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"}:
             return
         if not self._switch_lock.acquire(blocking=False):
             self.status_var.set("正在切换，请稍候…")
             return
-        display = f"{ {'gpt-5.6-luna': 'Luna', 'gpt-6-astra': 'Astra'}.get(model, 'Sol')} {effort}"
+        display = f"{ {'gpt-6-luna': 'GPT-6 Luna', 'gpt-6-astra': 'GPT-6 Astra'}.get(model, 'GPT-6.1 Sol')} {effort}"
         mode = "快速" if fast else "标准"
         self.status_var.set(f"正在切换到 {display}…")
         self.header_status_var.set(f"切换模型/速度中 · {mode}")
@@ -2260,7 +2622,7 @@ class OverlayApp:
 
     def switch_speed(self, model: str, effort: str, fast: bool) -> None:
         """Switch speed when the selected card maps to a Codex UIA tier."""
-        if model not in {"gpt-5.6-sol", "gpt-5.6-luna", "gpt-6-astra"}:
+        if model not in {"gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"}:
             self.status_var.set("该模型暂无 Codex 自动切换")
             self.header_status_var.set("仅显示公开监控数据")
             return
@@ -2298,7 +2660,7 @@ class OverlayApp:
             self.status_var.set(f"切换失败：{error}")
             self.header_status_var.set("数据监控中")
         else:
-            display = f"{ {'gpt-5.6-luna': 'Luna', 'gpt-6-astra': 'Astra'}.get(model, 'Sol')} {effort}"
+            display = f"{ {'gpt-6-luna': 'GPT-6 Luna', 'gpt-6-astra': 'GPT-6 Astra'}.get(model, 'GPT-6.1 Sol')} {effort}"
             mode = "快速" if fast else "标准"
             self.status_var.set(f"已切换到 {display} · {mode}")
             self.header_status_var.set("Codex 运行中 · 每 10 分钟刷新")
@@ -2379,20 +2741,13 @@ class OverlayApp:
         if self._fetching:
             return
         self._fetching = True
+        self._data_status_text = "正在刷新AA数据…"
+        self.status_var.set(self._data_status_text)
         threading.Thread(target=self._fetch_worker, daemon=True).start()
 
     def _fetch_worker(self) -> None:
-        result = fetch_metrics(self.api_url)
-        try:
-            aa_costs = fetch_aa_costs()
-        except Exception:
-            aa_costs = {}
-        try:
-            fast_metrics = fetch_fast_radar()
-        except Exception:
-            # Fast Radar is supplementary.  A temporary failure must not turn
-            # the working standard metrics into an error/blank state.
-            fast_metrics = {}
+        result = fetch_aa_metrics()
+        aa_costs = {key: metric.cost for key, metric in result.metrics.items() if metric.cost is not None}
         try:
             reset_forecast = fetch_reset_observatory()
             reset_error = None
@@ -2404,7 +2759,7 @@ class OverlayApp:
         self._queue.put(
             replace(
                 result,
-                fast_metrics=fast_metrics,
+                fast_metrics={},
                 reset_forecast=reset_forecast,
                 reset_error=reset_error,
                 aa_costs=aa_costs,
@@ -2431,9 +2786,10 @@ class OverlayApp:
 
     @staticmethod
     def _fast_family(model: str) -> str | None:
-        if model == "gpt-5.6-sol":
-            return "sol"
-        if model == "gpt-5.6-luna":
+        if model == "gpt-6.1-sol":
+            # The existing Sol speed records explicitly identify GPT-6 Sol.
+            return None
+        if model == "gpt-6-luna":
             return "luna"
         return None
 
@@ -2444,15 +2800,25 @@ class OverlayApp:
         radar: dict[str, FastRadarMetric],
     ) -> Metric | None:
         """Build an explicitly estimated Fast metric from published data."""
-        if standard is None:
+        if standard is not None and standard.source == "aa":
+            # AA pages measure Standard API only; never reuse Radar ratios.
+            return None
+        if not metric_has_sufficient_samples(standard):
             return None
         family = cls._fast_family(standard.model)
         acceleration = radar.get(family).acceleration if family and family in radar else None
+        # User-selected Luna fallback: 1.5x, explicitly an estimate.
+        # Keep a valid published ratio when available; never invent timing
+        # when the standard duration itself is missing.
+        if standard.model == "gpt-6-luna" and (
+            acceleration is None or not math.isfinite(acceleration) or acceleration <= 0
+        ):
+            acceleration = 1.5
         # User supplied current Astra client tooltip: '2x speed'. This is
         # an explicitly estimated duration, not a measured end-to-end result.
         if standard.model == "gpt-6-astra":
             acceleration = 2.0
-        cost = standard.cost * FAST_COST_MULTIPLIER if standard.cost is not None else None
+        cost = standard.cost * fast_cost_multiplier(standard.model) if standard.cost is not None else None
         minutes = standard.minutes / acceleration if standard.minutes is not None and acceleration and acceleration > 0 else None
         return Metric(
             model=standard.model,
@@ -2550,17 +2916,22 @@ class OverlayApp:
             self._cached_fast_radar.update(result.fast_metrics)
         if result.reset_forecast is not None:
             self._cached_reset_forecast = result.reset_forecast
-            self._maybe_notify_reset_forecast(result.reset_forecast)
+            # Recovery heartbeat now owns notifications: probability arms
+            # monitoring; an observed quota increase triggers the message.
         self._render_reset_forecast(result.reset_error)
         iq_by_card: dict[ModelCard, float | None] = {}
+        stale_cards = 0
         for card in self.cards:
             model, effort, tone = card.model, card.effort, card.tone
-            card._aa_cost = (result.aa_costs or {}).get((model, effort))
+            failed = result.error is not None or (model, effort) in (result.metric_errors or {})
             raw = result.metrics.get((model, effort))
             if raw is not None and not result.error:
                 self._cached_metrics[(model, effort)] = raw
-            if result.error and raw is None:
+            if failed and raw is None:
                 raw = self._cached_metrics.get((model, effort))
+            card._aa_cost = raw.cost if raw is not None and raw.source == "aa" else None
+            if raw is not None and failed:
+                stale_cards += 1
             metric = None
             if raw is not None:
                 metric = Metric(
@@ -2573,28 +2944,25 @@ class OverlayApp:
                     minutes=raw.minutes,
                     samples=raw.samples,
                     observed_at=raw.observed_at,
-                    stale=result.error is not None,
+                    stale=failed,
+                    source=raw.source,
+                    estimated=raw.estimated,
+                    fetched_at=raw.fetched_at,
                 )
             card.set_metric(metric, fast=False)
             card.set_metric(self._make_fast_metric(metric, self._cached_fast_radar), fast=True)
             family = self._fast_family(model)
             card.set_fast_radar(self._cached_fast_radar.get(family) if family else None)
-            iq_by_card[card] = metric.iq if metric is not None else None
+            iq_by_card[card] = metric.iq if is_iq_score_displayable(metric) else None
 
         # Reorder the actual card objects, so their model-switch callbacks
-        # remain attached to the correct model. Missing IQ values are placed
-        # last; exact ties use the original MODEL_SPECS order.
+        # remain attached to the correct model. Rows whose third-party IQ is
+        # hidden stay in their original slots and never affect the ranking.
         original_order = {
             (model, effort): index
             for index, (model, effort, _label, _tone) in enumerate(MODEL_SPECS)
         }
-        self.cards.sort(
-            key=lambda card: (
-                iq_by_card[card] is None,
-                -(iq_by_card[card] or 0.0),
-                original_order[(card.model, card.effort)],
-            )
-        )
+        self.cards = order_cards_by_visible_iq(self.cards, iq_by_card, original_order)
         width, height, _label = SIZE_PRESETS[self._size_preset]
         self._apply_layout(width, height)
         self.root.update_idletasks()
@@ -2602,21 +2970,14 @@ class OverlayApp:
         if result.error:
             self._data_status_text = f"更新失败：{result.error} · 保留当前可用值"
             self.status_var.set(self._data_status_text)
-            self.header_status_var.set("数据异常 · 已启用备用快照")
+            self.header_status_var.set("AA数据异常 · 无Radar回退")
         else:
-            local_time = result.fetched_at.astimezone().strftime("%H:%M:%S")
-            source_note = "（备用快照）" if result.fallback else ""
-            if result.observed_at:
-                try:
-                    observed = datetime.fromisoformat(result.observed_at.replace("Z", "+00:00")).astimezone().strftime("%H:%M")
-                    self._data_status_text = f"数据 {observed} 更新{source_note} · 抓取 {local_time}"
-                    self.status_var.set(self._data_status_text)
-                except ValueError:
-                    self._data_status_text = f"抓取于 {local_time}{source_note}"
-                    self.status_var.set(self._data_status_text)
-            else:
-                self._data_status_text = f"抓取于 {local_time}{source_note}"
-                self.status_var.set(self._data_status_text)
+            self._data_status_text = "AA数据已更新"
+            if stale_cards:
+                self._data_status_text = f"AA数据 · {stale_cards}档旧值*"
+            elif any("HTTP Error 404" not in error for error in (result.metric_errors or {}).values()):
+                self._data_status_text = "AA部分抓取失败"
+            self.status_var.set(self._data_status_text)
 
     def close(self) -> None:
         if self._closed:
@@ -2635,7 +2996,7 @@ class OverlayApp:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Codex Radar model monitor")
+    parser = argparse.ArgumentParser(description="Artificial Analysis model monitor")
     parser.add_argument("--api-url", default=os.environ.get("CODEXRADAR_URL", DEFAULT_API_URL))
     parser.add_argument("--interval-ms", type=int, default=int(os.environ.get("CODEXRADAR_INTERVAL_MS", DEFAULT_REFRESH_MS)))
     return parser.parse_args()
