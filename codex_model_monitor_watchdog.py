@@ -15,6 +15,8 @@ import os
 import subprocess
 import sys
 import time
+import logging
+from logging.handlers import RotatingFileHandler
 
 
 MONITOR_NAME = "codex_model_monitor.py"
@@ -91,9 +93,11 @@ def main() -> None:
     # Keep the mutex handle referenced for the entire supervisor lifetime.
     _ = mutex
 
+    logging.info("Launching monitor")
     monitor = _launch_monitor()
     while True:
         code = monitor.wait()
+        logging.info("Monitor exited: %s", code)
         if code == 0:
             # The monitor's close action is intentional.  Do not immediately
             # resurrect it over the user's current Codex session.
@@ -101,8 +105,17 @@ def main() -> None:
         else:
             # A crash/forced termination should recover without user action.
             time.sleep(RESTART_DELAY_SECONDS)
+        logging.info("Launching monitor")
         monitor = _launch_monitor()
 
 
 if __name__ == "__main__":
-    main()
+    log_dir = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "CodexModelMonitor")
+    os.makedirs(log_dir, exist_ok=True)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", handlers=[RotatingFileHandler(os.path.join(log_dir, "watchdog-v2.log"), maxBytes=1000000, backupCount=2, encoding="utf-8")])
+    logging.info("Supervisor starting")
+    try:
+        main()
+    except Exception:
+        logging.exception("Supervisor failed")
+        raise

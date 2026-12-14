@@ -4,17 +4,12 @@ Windows 上的非官方 Codex 模型监控悬浮窗，使用 Python / Tkinter。
 
 ## 功能
 
-- 展示模型评测分数、任务成本和耗时，每 10 分钟尝试刷新。
-- 每次启动或守护重启立即发起 AA 刷新，不等待周期；使用 no-cache 请求头，并避免重复请求。
-- 设置中选择显示模型、横向或竖向排列、紧凑尺寸；有分数的卡片按分数排序，无分数的卡片排在后面。
-- 支持 GPT-6.1 Sol low / medium / high / xhigh / max、GPT-6 Luna max，以及 Astra low / medium / high / xhigh / max / ultra。
-- 设置中还可选择 GPT-5.6 Luna max 和 GPT-6 Sol none / low / medium / high / xhigh / max；与新型号独立保留，不自动迁移勾选。
-- GPT-6.1 Sol 五档读取 AA 的 `gpt-6-1-sol` 系列页面和 release 身份，与客户端 `gpt-6.1-sol` 显式映射；不继承 GPT-6 Sol 的分数或速度数据。
-- 6.1 Sol 卡片与其他模型使用相同的 AA成本/题、分钟格式；官方 API 输入/输出价格保留在右键“GPT-6.1 Sol 官方信息”中。
-- 拖动定位，保存布局；设计为跟随 Codex 窗口显示、隐藏及移动。
-- 点击卡片尝试切换模型和推理强度；闪电切换普通/快速模式，点亮为红色。
-- Ctrl+Alt+M 显示/隐藏；齿轮打开设置。
-- 显示第三方 24h / 48h 重置概率，可通过已配置的 Hermes 发送飞书提醒。
+- 支持顶部横条、横向及竖向卡片。右键可调整布局、字号和显示档位。
+- 支持 GPT-6.3 Astra、GPT-6.2 Astra / Sol、GPT-6.1 Terra / Sol、GPT-6 Astra / Sol / Luna 和 GPT-5.6 Luna 的相应档位。
+- 展示 AA 智力指数、每题成本和解码耗时。每 10 分钟刷新，启动时先显示缓存。
+- 点击卡片循环预览标准、加速及本机支持的超快档。智力分数保留，价格和耗时随档位更新。右键可查看费用详情。
+- Ctrl+Alt+M 显示或隐藏。安装后也可从开始菜单打开 **Show Codex Model Monitor**。
+- 底栏显示第三方 24h / 48h 全局重置概率，右键可查看来源和时间。
 
 ## 安装与运行
 
@@ -47,39 +42,22 @@ powershell -ExecutionPolicy Bypass -File .\install_codex_model_monitor.ps1 -Star
 
 安装脚本仅建立指向当前目录的启动快捷方式，因此安装后请勿移动目录。守护程序负责异常退出后重启；悬浮窗主动关闭后，会等待 Codex 退出再启动。位置和选项保存在 `%LOCALAPPDATA%\CodexModelMonitor`。
 
-取消登录启动（不会结束已运行进程或删除配置）：
+移除登录启动和开始菜单快捷方式（保留运行中的程序和配置）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall_codex_model_monitor.ps1
 ```
 
-## 数据口径与局限
+## 数据口径
 
-- [Artificial Analysis](https://artificialanalysis.ai/)：所有卡片统一使用精确模型/档位的 AA 智力指数、每题加权成本和每题加权解码时间，不读取或回退 Radar。指数不是 IQ，不能与旧 Radar 分数直接比较。卡片标注 `AA`，缺失模型或字段显示“—”。
-- AA成本/题不是每百万 token 单价、订阅额度消耗或你的账单；分钟不包含首 token 等待和其他开销，不是 Codex 整项任务耗时。抓取时间不等于评测日期，未公开评测日期时明确注明。
-- 卡片和底栏不显示基准日期或抓取时间，仅保留模型耗时及更新状态。新增型号不改变已有显示勾选。
-- AA 没有独立 Fast 实测数据，闪电模式成本/时间显示“—”，智力指数仍注明 `AA·标准`；不再套用 Radar 速度比或价格倍率。
-- [Codex Reset Monitor](https://codexreset.org/)：第三方实验性预测，不保证实际重置。来源超过两小时、数据无效或请求失败时不触发新提醒。
-
-上游页面、模型名称、价格与客户端 UI 可能变化，功能可能需要维护。新增 Astra xhigh / max / ultra 尚未全部完成真实桌面点击验证。
-
-## 飞书提醒（可选）
-
-如果本机 Hermes 已配置飞书，程序可复用它发送提醒，不包含任何账号或凭据。可通过 `HERMES_EXECUTABLE` 指定程序，通过 `HERMES_FEISHU_TARGET` 指定目标，默认 `feishu`（Hermes 默认频道）。
-
-24h 或 48h 概率严格大于 90% 时尝试提醒；成功发送后滚动 24 小时最多一次。**安装前请确认 Hermes 默认接收目标：满足条件时会自动发送。**
-
-## 桌面自动化注意事项
-
-切换功能依赖 Windows UI Automation、菜单文字和部分键盘操作；不支持保证所有语言、缩放比例或 Codex 版本。切换时请避免同时操作鼠标键盘。
-
-**此版本保留个人使用时的行为：Ultra 切换流程可能自动点击“使用完整访问权限”确认按钮。若不接受此权限行为，请勿使用 Ultra 卡片切换，并先修改相应确认逻辑。**
-
-本仓库只发布源代码及安装说明，不包含个人设置、凭据、运行日志、截图或 Hermes 配置。与 OpenAI 及上述第三方数据站没有官方关联。
+- [Artificial Analysis](https://artificialanalysis.ai/) 提供对应模型和档位的标准评测。缺失指标显示「—」，缓存数据标「*」。
+- 加速和超快的美元成本按 API 费率估算，耗时按生成速度折算。个人账单、套餐额度消耗和实际任务耗时需分别查看。
+- [Codex Reset Observatory](https://codex.gussuriworks.com/en) 提供全局重置概率。缓存或来源延迟时标「*」，超过 24 小时的数据停止显示。个人额度周期请在 Codex 中查看。
+- 部分卡片的右键菜单支持切换当前聊天模型。该入口依赖 Codex 桌面应用的菜单和 Windows UI Automation。
 
 ## 检查
 
 ```powershell
-python -m py_compile codex_model_monitor.py codex_model_monitor_watchdog.py
+python -m py_compile codex_model_monitor.py codex_model_monitor_watchdog.py show_monitor.py
 python -m unittest discover -s tests
 ```

@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Artificial Analysis model monitor for Windows.
 
 This is a small, dependency-light desktop overlay.  It polls the public
@@ -10,12 +10,13 @@ visibility/minimized state of the Codex desktop application.
 from __future__ import annotations
 
 import argparse
+import gzip
 import ctypes
 import ctypes.wintypes as wintypes
 import json
 import math
 from html.parser import HTMLParser
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import queue
 import re
@@ -26,7 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, replace, asdict
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 
@@ -52,26 +53,40 @@ except Exception:  # pragma: no cover - depends on the Windows runtime
 # Configuration
 
 DEFAULT_API_URL = "https://codexradar.com/api/intelligence-efficiency-metrics"
-AA_COST_PAGES = {
-    ("gpt-6-astra", "xhigh"): ("gpt-6-astra-xhigh", "GPT-6 Astra (xhigh)"),
-    ("gpt-6-astra", "max"): ("gpt-6-astra", "GPT-6 Astra (max)"),
-    ("gpt-6-astra", "low"): ("gpt-6-astra-low", "GPT-6 Astra (low)"),
-    ("gpt-6-astra", "medium"): ("gpt-6-astra-medium", "GPT-6 Astra (medium)"),
-    ("gpt-6-astra", "high"): ("gpt-6-astra-high", "GPT-6 Astra (high)"),
-    ("gpt-6.1-sol", "low"): ("gpt-6-1-sol-low", "GPT-6.1 Sol (low)"),
-    ("gpt-6.1-sol", "medium"): ("gpt-6-1-sol-medium", "GPT-6.1 Sol (medium)"),
-    ("gpt-6.1-sol", "high"): ("gpt-6-1-sol-high", "GPT-6.1 Sol (high)"),
-    ("gpt-6.1-sol", "max"): ("gpt-6-1-sol", "GPT-6.1 Sol (max)"),
-    ("gpt-6.1-sol", "xhigh"): ("gpt-6-1-sol-xhigh", "GPT-6.1 Sol (xhigh)"),
-    ("gpt-6-luna", "max"): ("gpt-6-luna", "GPT-6 Luna (max)"),
-    ("gpt-5.6-luna", "max"): ("gpt-5-6-luna", "GPT-5.6 Luna (max)"),
-    ("gpt-6-sol", "none"): ("gpt-6-sol-non-reasoning", "GPT-6 Sol (Non-reasoning)"),
-    ("gpt-6-sol", "low"): ("gpt-6-sol-low", "GPT-6 Sol (low)"),
-    ("gpt-6-sol", "medium"): ("gpt-6-sol-medium", "GPT-6 Sol (medium)"),
-    ("gpt-6-sol", "high"): ("gpt-6-sol-high", "GPT-6 Sol (high)"),
-    ("gpt-6-sol", "xhigh"): ("gpt-6-sol-xhigh", "GPT-6 Sol (xhigh)"),
-    ("gpt-6-sol", "max"): ("gpt-6-sol", "GPT-6 Sol (max)"),
+AA_MODEL_BASE = "https://artificialanalysis.ai/models/"
+STANDARD_TIERS = ("low", "medium", "high", "xhigh", "max")
+# Only offer measured, locally selectable tiers for the new releases.
+# Historic options remain available even where AA now omits some metrics.
+RELEASES = {
+    "gpt-6.3-astra": ("GPT-6.3 Astra", "purple", STANDARD_TIERS + ("persistent",)),
+    "gpt-6.2-astra": ("GPT-6.2 Astra", "purple", STANDARD_TIERS),
+    "gpt-6.2-sol": ("GPT-6.2 Sol", "gold", STANDARD_TIERS),
+    "gpt-6.1-terra": ("GPT-6.1 Terra", "teal", STANDARD_TIERS),
+    "gpt-6.1-sol": ("GPT-6.1 Sol", "gold", STANDARD_TIERS),
+    "gpt-6-luna": ("GPT-6 Luna", "neutral", STANDARD_TIERS),
+    "gpt-6-astra": ("GPT-6 Astra", "purple", STANDARD_TIERS + ("ultra",)),
+    "gpt-5.6-luna": ("GPT-5.6 Luna", "neutral", ("max",)),
+    "gpt-6-sol": ("GPT-6 Sol", "gold", ("none",) + STANDARD_TIERS),
 }
+SWITCHABLE_MODELS = frozenset({
+    "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra",
+    "gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra",
+})
+EFFORT_LABELS = {"low": "低", "medium": "中", "high": "高", "xhigh": "极高",
+                 "max": "最高", "ultra": "超高", "persistent": "持久"}
+MODEL_SPECS = tuple(
+    (model, effort, f"{name} {effort}", tone)
+    for model, (name, tone, efforts) in RELEASES.items()
+    for effort in efforts
+)
+AA_COST_PAGES = {}
+for _model, (_name, _tone, _efforts) in RELEASES.items():
+    for _effort in _efforts:
+        if _effort == "ultra":
+            continue
+        _suffix = "non-reasoning" if _effort == "none" else _effort
+        _slug = _model.replace(".", "-") + ("" if _effort == "max" else "-" + _suffix)
+        AA_COST_PAGES[(_model, _effort)] = (_slug, f"{_name} ({_suffix})")
 
 
 def parse_aa_cost(page: str, slug: str, label: str) -> float:
@@ -125,13 +140,8 @@ def parse_aa_cost(page: str, slug: str, label: str) -> float:
     raise ValueError("AA 未提供该档位的任务成本")
 
 
-def parse_aa_metrics(page: str, slug: str, label: str, model: str, effort: str) -> Metric:
-    """Read AA's page-selected model, never a neighbouring comparison model.
-
-    AA publishes the weighted decode duration in seconds in its Flight model
-    object; its public minutes chart divides this value by 60.  This excludes
-    time to first token and overhead and is not Codex task wall-clock time.
-    """
+def _flight_text(page: str) -> str:
+    """Reassemble public, server-rendered Next.js data fragments."""
     decoder = json.JSONDecoder()
     fragments: list[str] = []
     marker = "self.__next_f.push("
@@ -150,19 +160,43 @@ def parse_aa_metrics(page: str, slug: str, label: str, model: str, effort: str) 
             if isinstance(payload, list) and len(payload) >= 2 and payload[0] == 1:
                 fragments.extend(part for part in payload[1:] if isinstance(part, str))
 
+    return "".join(fragments)
+
+
+def _aa_rows(page: str) -> list[dict]:
+    """Decode the release table once. Older per-tier pages use currentModel."""
+    decoder = json.JSONDecoder()
+    flight = _flight_text(page)
+    rows = []
+    for match in re.finditer(r'"(currentModel|initialModels)"\s*:\s*', flight):
+        try:
+            value, _ = decoder.raw_decode(flight, match.end())
+        except ValueError:
+            continue
+        if match[1] == "currentModel" and isinstance(value, dict):
+            rows.append(value)
+        elif match[1] == "initialModels" and isinstance(value, list):
+            for row in value:
+                if not isinstance(row, dict):
+                    continue
+                creator = row.get("creator")
+                if isinstance(creator, dict) and creator.get("slug") == "openai":
+                    rows.append(row)
+    return rows
+
+
+def parse_aa_metrics(page: str, slug: str, label: str, model: str, effort: str) -> Metric:
+    return _aa_metric(_aa_rows(page), slug, label, model, effort)
+
+
+def _aa_metric(rows, slug: str, label: str, model: str, effort: str) -> Metric:
+    """Release pages include peers and other tiers. Never borrow their values."""
     def number(value: Any) -> float | None:
         if type(value) in (int, float) and math.isfinite(value) and value >= 0:
             return float(value)
         return None
 
-    # Restrict the search to the actual selected model prop.  Model dropdowns
-    # contain other exact slugs, so matching a slug anywhere in the page is unsafe.
-    flight_text = "".join(fragments)
-    for match in re.finditer(r'"currentModel"\s*:\s*', flight_text):
-        try:
-            row, _end = decoder.raw_decode(flight_text, match.end())
-        except ValueError:
-            continue
+    for row in rows:
         if not isinstance(row, dict) or row.get("slug") != slug:
             continue
         # AA display labels may change capitalization without changing the
@@ -173,7 +207,7 @@ def parse_aa_metrics(page: str, slug: str, label: str, model: str, effort: str) 
             continue
         release = row.get("release")
         tier = row.get("effort")
-        aa_release = {"gpt-5.6-luna": "gpt-5-6-luna", "gpt-6.1-sol": "gpt-6-1-sol"}.get(model, model)
+        aa_release = model.replace(".", "-")
         if not isinstance(release, dict) or release.get("slug") != aa_release:
             continue
         non_reasoning = (model == "gpt-6-sol" and effort == "none"
@@ -192,59 +226,74 @@ def parse_aa_metrics(page: str, slug: str, label: str, model: str, effort: str) 
     raise ValueError("AA 页面未提供身份及推理档位完全匹配的模型数据")
 
 
-def fetch_aa_metrics() -> FetchResult:
-    """Fetch public AA model pages only, preserving partial availability."""
-    def fetch(item):
-        key, (slug, label) = item
-        for attempt in range(2):
-            try:
-                request = urllib.request.Request("https://artificialanalysis.ai/models/" + slug,
-                                                 headers={"User-Agent": "CodexModelMonitor/1.0",
-                                                          "Cache-Control": "no-cache", "Pragma": "no-cache"})
-                with urllib.request.urlopen(request, timeout=15) as response:
-                    final_url = response.geturl().split("?", 1)[0].rstrip("/")
-                    if final_url != "https://artificialanalysis.ai/models/" + slug:
-                        raise ValueError("AA 模型页面重定向不匹配")
-                    page = response.read().decode("utf-8")
-                metric = parse_aa_metrics(page, slug, label, *key)
-                return key, replace(metric, fetched_at=datetime.now(timezone.utc).isoformat()), None
-            except urllib.error.HTTPError as exc:
-                # Missing tiers and explicit HTTP errors are not network EOFs.
-                return key, None, f"{key[0]} {key[1]}: {exc}"
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                if attempt == 0:
-                    continue
-                return key, None, f"{key[0]} {key[1]}: {exc}"
-            except Exception as exc:
-                return key, None, f"{key[0]} {key[1]}: {exc}"
+def _aa_release_rows(model: str) -> list[dict]:
+    url = AA_MODEL_BASE + model.replace(".", "-")
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "CodexModelMonitor/1.1", "Accept-Encoding": "gzip",
+    })
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=25) as response:
+                if response.geturl().split("?", 1)[0].rstrip("/") != url:
+                    raise ValueError("AA 模型页面重定向不匹配")
+                data = response.read()
+            if data.startswith(b"\x1f\x8b"):
+                data = gzip.decompress(data)
+            return _aa_rows(data.decode("utf-8"))
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError, EOFError):
+            if attempt:
+                raise
+
+
+def fetch_aa_metrics(on_result=None, selected=()) -> FetchResult:
+    """Fetch each release once, prioritizing the models already on screen."""
+    groups = {}
+    for key, identity in AA_COST_PAGES.items():
+        groups.setdefault(key[0], {})[key] = identity
+    priority = {item.partition("/")[0] for item in selected}
+    metrics, errors = {}, {}
+
+    def snapshot(partial):
+        return FetchResult(metrics.copy(), None, datetime.now(timezone.utc),
+                           error=None if partial or metrics else "AA 数据暂时不可用",
+                           metric_errors=errors.copy(), partial=partial)
+
     with ThreadPoolExecutor(max_workers=3) as pool:
-        results = list(pool.map(fetch, AA_COST_PAGES.items()))
-    metrics = {key: metric for key, metric, _error in results if metric is not None}
-    errors = [error for _key, _metric, error in results if error]
-    return FetchResult(metrics=metrics, observed_at=None, fetched_at=datetime.now(timezone.utc),
-                       error="; ".join(errors) if not metrics else None,
-                       metric_errors={key: error for key, _metric, error in results if error})
+        futures = {pool.submit(_aa_release_rows, model): model
+                   for model in sorted(groups, key=lambda item: item not in priority)}
+        for future in as_completed(futures):
+            model = futures[future]
+            try:
+                rows = future.result()
+            except Exception as exc:
+                for key in groups[model]:
+                    errors[key] = str(exc)
+            else:
+                stamp = datetime.now(timezone.utc).isoformat()
+                for key, (slug, label) in groups[model].items():
+                    try:
+                        metric = _aa_metric(rows, slug, label, *key)
+                    except ValueError as exc:
+                        errors[key] = str(exc)
+                    else:
+                        metrics[key] = replace(metric, fetched_at=stamp)
+            if on_result is not None:
+                on_result(snapshot(True))
+    return snapshot(False)
 
 
 def fetch_aa_costs() -> dict[tuple[str, str], float]:
-    # Public page-embedded JSON, not an undocumented/private billing API.
-    def fetch(item):
-        key, (slug, label) = item
-        try:
-            request = urllib.request.Request("https://artificialanalysis.ai/models/" + slug,
-                                             headers={"User-Agent": "CodexModelMonitor/1.0"})
-            with urllib.request.urlopen(request, timeout=15) as response:
-                page = response.read().decode("utf-8")
-            return key, parse_aa_cost(page, slug, label)
-        except Exception:
-            return key, None
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        return {key: cost for key, cost in pool.map(fetch, AA_COST_PAGES.items()) if cost is not None}
+    return {key: metric.cost for key, metric in fetch_aa_metrics().metrics.items()
+            if metric.cost is not None}
+
+
 DEFAULT_FALLBACK_URL = "https://codexradar.com/data/intelligence-efficiency.json?v=20260804-activity24h"
 FAST_RADAR_URL = "https://codexradar.com/data/fast-radar-history.json"
 # Codex Reset Observatory's public, read-only forecast feed.  This is a
 # third-party heuristic and is displayed separately from the model metrics.
-RESET_OBSERVATORY_URL = "https://codexreset.org/"
+RESET_OBSERVATORY_URL = "https://codex.gussuriworks.com/en"
 # Hermes' standalone sender reuses the Feishu credentials already configured
 # in Hermes (~/.hermes/.env + config.yaml).  No Feishu token is copied into
 # this monitor.  ``feishu`` means Hermes' configured home channel; users can
@@ -255,10 +304,59 @@ DEFAULT_HERMES_FEISHU_TARGET = "feishu"
 HERMES_SEND_TIMEOUT_SECONDS = 25
 RESET_ALERT_THRESHOLD = 0.90
 RESET_ALERT_COOLDOWN_SECONDS = 24 * 60 * 60
-# The public Codex Radar page documents Fast as approximately 2.5x the
-# Standard cost.  It does not publish a per-model Fast price feed, so the
-# overlay marks this part as an estimate rather than presenting it as a bill.
-FAST_COST_MULTIPLIER = 2.5
+# https://learn.chatgpt.com/docs/agent-configuration/speed
+# https://learn.chatgpt.com/docs/pricing and https://developers.openai.com/api/docs/pricing
+SPEED_NAMES = {"standard": "标准", "fast": "加速", "ultrafast": "超快"}
+ULTRA_LIMITS = {"gpt-6.2-sol": 4.5, "gpt-6.2-astra": 4.5, "gpt-6-astra": 8, "gpt-6.1-sol": None}
+PROMO_END = datetime(2027, 3, 1, 8, tzinfo=timezone.utc)
+
+
+def speed_catalog():
+    """Only display speed tiers offered to this desktop account."""
+    directory = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    for filename in ("models_cache.codex_work_desktop.json", "models_cache.json"):
+        try:
+            with open(os.path.join(directory, filename), encoding="utf-8") as stream:
+                rows = json.load(stream)["models"]
+            result = {}
+            for row in rows:
+                model = row["slug"]
+                if model not in RELEASES or row.get("visibility") == "hide":
+                    continue
+                modes = set(row.get("additional_speed_tiers") or [])
+                fast = next((t for t in (row.get("service_tiers") or [])
+                             if t.get("id") in ("priority", "fast")), {})
+                match = re.search(r"(\d+(?:\.\d+)?)\s*[x×]\s*speed", fast.get("description") or "", re.I)
+                speed = float(match.group(1)) if match and float(match.group(1)) > 1 else None
+                tiers = ["standard"]
+                if "fast" in modes:
+                    tiers.append("fast")
+                    if "ultrafast" in modes and model in ULTRA_LIMITS:
+                        tiers.append("ultrafast")
+                result[model] = (tuple(tiers), speed)
+            if result:
+                return result
+        except (OSError, TypeError, AttributeError, KeyError, ValueError):
+            continue
+    return {}
+
+
+def speed_rates(model, mode, fast_speed, now=None):
+    """API price, generation speed, and Pro included usage, relative to Standard."""
+    if mode == "standard":
+        return 1., 1., 1.
+    if mode == "fast":
+        if model == "gpt-5.6-luna":
+            return None, fast_speed, None
+        included = 2. if model in {"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"} else 2.5
+        return 2., fast_speed, included
+    if mode == "ultrafast" and model in ULTRA_LIMITS:
+        newer = model in {"gpt-6.2-astra", "gpt-6.2-sol"}
+        promo = newer and (now or datetime.now(timezone.utc)) < PROMO_END
+        return (3. if promo else 6.), ULTRA_LIMITS[model], (6. if newer else 8.)
+    return None, None, None
+
+
 SOL61_MODEL = "gpt-6.1-sol"
 SOL61_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 SOL61_INFO = (
@@ -270,14 +368,13 @@ SOL61_INFO = (
     "输入 $2；缓存输入 $0.10；缓存写入 $2.50；输出 $10\n"
     "输入超过 272K：输入 $4；缓存输入 $0.20；缓存写入 $5；输出 $15\n"
     "Fast 为标准价格的 2 倍；Batch/Flex 为标准价格的一半。\n\n"
-    "任务均价、智力和耗时等待对应 GPT-6.1 Sol 的公开评测，\n"
-    "不会使用 GPT-6 Sol 的旧结果。每 10 分钟检查新数据。\n\n"
+    "每 10 分钟检查一次 Artificial Analysis 对应档位的评测。\n\n"
     "来源：https://developers.openai.com/api/docs/models/gpt-6.1-sol"
 )
 
 
 def fast_cost_multiplier(model: str) -> float:
-    return 2.0 if model == SOL61_MODEL else FAST_COST_MULTIPLIER
+    return speed_rates(model, "fast", None)[0]
 
 # Require a modest sample count before presenting third-party IQ as a score.
 # Duration averages remain visible at lower counts, with the sample count shown
@@ -291,12 +388,19 @@ WINDOW_POLL_MS = 160
 HOTKEY_POLL_MS = 180
 
 SIZE_PRESETS = {
-    # Several compact choices are available; there is intentionally no large
-    # preset because the overlay already has generous standard dimensions.
-    "tiny": (168, 104, "特小"),
-    "small": (196, 108, "小"),
-    "standard": (232, 112, "标准"),
+    "tiny": (204, 76, "紧凑"),
+    "small": (240, 88, "小"),
+    "standard": (288, 104, "标准"),
+    "large": (328, 119, "大字"),
 }
+
+
+def overlay_dimensions(preset: str, dpi: int) -> tuple[int, int]:
+    # A floating panel should not occupy most of the workspace at 300%.
+    factor = max(1.0, min(2.0, 1.0 + (dpi / 96 - 1.0) * 0.25))
+    width, height, _ = SIZE_PRESETS[preset]
+    return round(width * factor), round(height * factor)
+
 
 SETTINGS_SCHEMA = "codex-model-monitor"
 SETTINGS_VERSION = 1
@@ -314,29 +418,11 @@ def _settings_file_path() -> str:
     # settings.  The home-directory fallback keeps the monitor usable in
     # stripped-down/test environments where the variable is unavailable.
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    install_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.path.basename(install_parent) == "CodexModelMonitorApp":
+        base = os.path.dirname(install_parent)
     return os.path.join(base, SETTINGS_DIR_NAME, SETTINGS_FILE_NAME)
 
-MODEL_SPECS = (
-    ("gpt-6.1-sol", "low", "GPT-6.1 Sol low", "gold"),
-    ("gpt-6.1-sol", "medium", "GPT-6.1 Sol medium", "gold"),
-    ("gpt-6.1-sol", "high", "GPT-6.1 Sol high", "gold"),
-    ("gpt-6.1-sol", "max", "GPT-6.1 Sol max", "gold"),
-    ("gpt-6.1-sol", "xhigh", "GPT-6.1 Sol xhigh", "gold"),
-    ("gpt-6-luna", "max", "GPT-6 Luna max", "neutral"),
-    ("gpt-6-astra", "low", "Astra low", "purple"),
-    ("gpt-6-astra", "medium", "Astra medium", "purple"),
-    ("gpt-6-astra", "high", "Astra high", "purple"),
-    ("gpt-6-astra", "xhigh", "Astra xhigh", "purple"),
-    ("gpt-6-astra", "max", "Astra max", "purple"),
-    ("gpt-6-astra", "ultra", "Astra ultra", "purple"),
-    ("gpt-5.6-luna", "max", "GPT-5.6 Luna max", "neutral"),
-    ("gpt-6-sol", "none", "GPT-6 Sol none", "gold"),
-    ("gpt-6-sol", "low", "GPT-6 Sol low", "gold"),
-    ("gpt-6-sol", "medium", "GPT-6 Sol medium", "gold"),
-    ("gpt-6-sol", "high", "GPT-6 Sol high", "gold"),
-    ("gpt-6-sol", "xhigh", "GPT-6 Sol xhigh", "gold"),
-    ("gpt-6-sol", "max", "GPT-6 Sol max", "gold"),
-)
 
 COLORS = {
     "window": "#0a1020",
@@ -344,17 +430,20 @@ COLORS = {
     "panel_alt": "#0d1626",
     "border": "#253450",
     "text": "#e7edf8",
-    "muted": "#8492aa",
-    "dim": "#5f6d84",
-    "gold": "#f2c117",
-    "gold_bg": "#1b1b20",
+    "muted": "#b0bed4",
+    "dim": "#9aaac3",
+    "gold": "#ffce54",
+    "gold_bg": "#211f1c",
     "gold_border": "#6f5b16",
     "neutral": "#d8dfef",
     "neutral_bg": "#20283a",
     "neutral_border": "#6c7890",
-    "purple": "#a36bff",
-    "purple_bg": "#1f173b",
+    "purple": "#bd99ff",
+    "purple_bg": "#211b35",
     "purple_border": "#6040a3",
+    "teal": "#50ddca",
+    "teal_bg": "#112827",
+    "teal_border": "#357f79",
     "good": "#60d394",
     "warn": "#f4bd57",
     "error": "#ff7787",
@@ -410,6 +499,7 @@ class FetchResult:
     reset_error: str | None = None
     aa_costs: dict[tuple[str, str], float] | None = None
     metric_errors: dict[tuple[str, str], str] | None = None
+    partial: bool = False
 
 
 def metric_has_sufficient_samples(metric: Metric | None) -> bool:
@@ -696,6 +786,18 @@ class Win32:
         cls.user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
 
 
+def _normalized_model_name(name: str) -> str:
+    return re.sub(r"^(GPT-[0-9.]+)-", r"\1 ", name.strip())
+
+
+def _model_button_name(name: str) -> bool:
+    name = _normalized_model_name(name)
+    return (name.startswith(("GPT-5.6 ", "5.6 ", "6.0 Astra")) or
+            any(name == prefix or name.startswith(prefix + " ")
+                for full, _, _ in RELEASES.values()
+                for prefix in (full, full.removeprefix("GPT-"))))
+
+
 class CodexUIA:
     """Small UI Automation adapter for Codex's model picker.
 
@@ -773,10 +875,7 @@ class CodexUIA:
         element = self._find_wait(
             lambda item: self._type(item) == button_type
             and self._is_visible(item)
-            and self._name(item).startswith((
-                "GPT-6 Astra", "GPT-6.1 Sol", "GPT-6 Luna",
-                "GPT-5.6 ", "5.6 ", "6 Astra", "6.1 Sol", "6 Luna", "6.0 Astra",
-            ))
+            and _model_button_name(self._name(item))
         )
         if element is None:
             raise RuntimeError("未找到 Codex 模型按钮")
@@ -823,24 +922,8 @@ class CodexUIA:
         """Select one supported model/tier; return (actual_effort, speed)."""
         if self._name(self._button()).startswith("GPT-"):
             return self._switch_current_model(model, effort)
-        model_names = {
-            "gpt-6.1-sol": "6.1 Sol",
-            "gpt-6-luna": "6 Luna",
-            "gpt-6-astra": "6 Astra",
-        }
-        effort_names = {
-            ("gpt-6.1-sol", "low"): "低",
-            ("gpt-6.1-sol", "medium"): "中",
-            ("gpt-6.1-sol", "high"): "高",
-            ("gpt-6.1-sol", "xhigh"): "极高",
-            ("gpt-6.1-sol", "max"): "最高",
-            ("gpt-6-luna", "max"): "最高",
-            ("gpt-6-astra", "low"): "低",
-            ("gpt-6-astra", "medium"): "中",
-            ("gpt-6-astra", "high"): "高",
-        }
-        model_name = model_names.get(model)
-        target_name = effort_names.get((model, effort))
+        model_name = RELEASES[model][0].removeprefix("GPT-")
+        target_name = EFFORT_LABELS.get(effort)
         if model_name is None or target_name is None:
             raise RuntimeError(f"不支持的模型档位：{model}/{effort}")
 
@@ -975,10 +1058,10 @@ class CodexUIA:
         return checkbox
 
     def _switch_current_model(self, model: str, effort: str) -> tuple[str, str]:
-        names = {"gpt-6-astra": "GPT-6 Astra", "gpt-6.1-sol": "GPT-6.1 Sol", "gpt-6-luna": "GPT-6 Luna"}
-        tiers = ("low", "medium", "high", "xhigh", "max", "ultra")
-        labels = ("低", "中", "高", "极高", "最高", "超高")
-        target = names[model]
+        if effort == "ultra":
+            raise RuntimeError("Select this reasoning effort directly in Codex.")
+        target = RELEASES[model][0]
+        tiers = tuple(EFFORT_LABELS)
         index = tiers.index(effort) + 1
         self._expand(self._button())
         selector = self._find_wait(lambda e: self._type(e) == 50011
@@ -987,7 +1070,7 @@ class CodexUIA:
         if selector is None:
             raise RuntimeError("未找到选择模型菜单")
         self._invoke(selector)
-        radio = self._find_wait(lambda e: self._type(e) == 50013 and self._name(e) == target)
+        radio = self._find_wait(lambda e: self._type(e) == 50013 and _normalized_model_name(self._name(e)) == target)
         if radio is None:
             raise RuntimeError(f"未找到模型：{target}")
         self._invoke(radio)
@@ -997,28 +1080,20 @@ class CodexUIA:
         time.sleep(0.2)
         self._expand(self._button())
         def position():
-            status = self._find_wait(lambda e: self._type(e) == 50020 and self._name(e).startswith(target + " ") and "项，共" in self._name(e))
+            status = self._find_wait(lambda e: self._type(e) == 50020 and _normalized_model_name(self._name(e)).startswith(target + " ") and "项，共" in self._name(e))
             match = re.search(r"第\s*(\d+)\s*项，共\s*(\d+)", self._name(status)) if status is not None else None
             if not match:
                 raise RuntimeError("无法读取模型强度实际位置")
             return int(match[1]), int(match[2])
         for _ in range(8):
             current, count = position()
-            if index > count:
+            if index > count or (effort == "persistent" and count != len(tiers)):
                 raise RuntimeError("当前模型没有此强度")
             if current == index:
                 break
             self._menu_item("强度").SetFocus()
             Win32.key_tap(0x27 if current < index else 0x25)
             time.sleep(0.15)
-            if effort == "ultra":
-                # User explicitly chose the left-hand full-access option
-                # for the Ultra confirmation dialog.
-                confirm = self._find_wait(lambda e: self._type(e) == 50000 and self._name(e) == "使用完整访问权限", timeout=1.0)
-                if confirm is not None:
-                    self._invoke(confirm)
-                    time.sleep(0.2)
-                    self._expand(self._button())
         if position()[0] != index:
             raise RuntimeError("模型强度切换校验失败")
         checkbox = self._speed_checkbox()
@@ -1028,9 +1103,9 @@ class CodexUIA:
         speed = "快速" if fast else "标准"
         Win32.escape()
         time.sleep(0.2)
-        if not self._name(self._button()).startswith(target + " "):
+        if not _normalized_model_name(self._name(self._button())).startswith(target + " "):
             raise RuntimeError("模型名称校验失败")
-        return labels[index - 1], speed
+        return EFFORT_LABELS[effort], speed
 
 
 def _looks_like_codex(path: str, _title: str, _class_name: str, process_hint: str) -> bool:
@@ -1244,52 +1319,88 @@ def fetch_fast_radar() -> dict[str, FastRadarMetric]:
     return result
 
 
+def _reset_age(stamp: str, now: datetime | None = None) -> float:
+    if not isinstance(stamp, str):
+        raise ValueError("重置来源检查时间缺失")
+    checked = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if checked.tzinfo is None:
+        raise ValueError("重置来源检查时间缺少时区")
+    age = ((now or datetime.now(timezone.utc)) - checked).total_seconds()
+    if age < -300:
+        raise ValueError("重置来源检查时间异常")
+    return age
+
+
+def _checked_forecast(p24, p48, stamp, stale, now=None) -> ResetForecast:
+    if not all(type(p) in (int, float) and 0 <= p <= 1 for p in (p24, p48)) or p24 > p48:
+        raise ValueError("重置概率异常")
+    age = _reset_age(stamp, now)
+    return ResetForecast(p24, p48, "Codex Reset Observatory", stamp, stale or age > 7200)
+
+
 def parse_reset_monitor(page: str, now: datetime | None = None) -> ResetForecast:
-    """Parse public server-rendered final values, never animated zeroes."""
-    class Fields(HTMLParser):
-        def __init__(self):
-            super().__init__()
-            self.values = {}
-        def handle_starttag(self, tag, attrs):
-            fields = dict(attrs)
-            key = fields.get("data-testid", "")
-            if key in {"probability-ring-24h", "probability-ring-48h"}:
-                value = float(fields["data-target-value"])
-                if not math.isfinite(value) or not 0 <= value <= 100 or key in self.values:
-                    raise ValueError("重置预测值无效或重复")
-                self.values[key] = value / 100
-    parser = Fields()
-    parser.feed(page)
-    values = parser.values
-    if len(values) != 2:
-        raise ValueError("codexreset.org 缺少最终概率数据")
-    if values["probability-ring-48h"] < values["probability-ring-24h"]:
-        raise ValueError("重置预测时间窗口不一致")
-    freshness = page.split("Monitor freshness</h2>", 1)
-    match = re.search(r'<time\b[^>]*datetime="([^"]+)"', freshness[1][:2500], re.I) if len(freshness) == 2 else None
-    if not match:
-        raise ValueError("codexreset.org 缺少源检查时间")
-    timestamp = datetime.fromisoformat(match[1].replace("Z", "+00:00"))
-    if timestamp.tzinfo is None:
-        raise ValueError("源检查时间缺少时区")
-    age = ((now or datetime.now(timezone.utc)) - timestamp).total_seconds()
-    return ResetForecast(values["probability-ring-24h"], values["probability-ring-48h"],
-                         "codexreset.org 实验性预测；非官方承诺", match[1], age > 7200 or age < -300)
+    """Read both horizons and source health from the same Observatory snapshot."""
+    flight = _flight_text(page)
+    for match in re.finditer(r'"initialData"\s*:\s*', flight):
+        try:
+            data, _ = json.JSONDecoder().raw_decode(flight, match.end())
+        except ValueError:
+            continue
+        if not isinstance(data, dict) or data.get("schemaVersion") != "public-v1":
+            continue
+        view, health = data.get("viewModel"), data.get("dataHealth")
+        if not isinstance(view, dict) or not isinstance(health, dict):
+            continue
+        stale = health.get("stale") is not False or health.get("overall") != "ok"
+        stamp = data.get("checkedAt")
+        if _reset_age(view.get("lastUpdated"), now) > _reset_age(stamp, now):
+            stamp = view["lastUpdated"]
+        return _checked_forecast(view.get("probability24h"), view.get("probability48h"),
+                                 stamp, stale, now)
+    raise ValueError("重置预测源未返回可核验的概率")
 
 
 def fetch_reset_observatory() -> ResetForecast:
-    """Fetch Codex Reset Monitor; old name retained for local callers."""
-    request = urllib.request.Request(
-        RESET_OBSERVATORY_URL,
-        headers={
-            "Accept": "text/html",
-            "Cache-Control": "no-cache",
-            "User-Agent": "Mozilla/5.0",
-        },
-        method="GET",
-    )
-    with urllib.request.urlopen(request, timeout=12) as response:
-        return parse_reset_monitor(response.read().decode("utf-8"))
+    request = urllib.request.Request(RESET_OBSERVATORY_URL, headers={
+        "Accept": "text/html", "Cache-Control": "no-cache",
+        "User-Agent": "CodexModelMonitor/1.1",
+    })
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=22) as response:
+                if response.geturl().rstrip("/") != RESET_OBSERVATORY_URL:
+                    raise ValueError("重置预测来源不匹配")
+                return parse_reset_monitor(response.read().decode("utf-8"))
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, OSError, EOFError):
+            if attempt:
+                raise
+            time.sleep(1)
+
+
+def _load_reset_cache(path: str) -> ResetForecast | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            row = json.load(f)
+        if not isinstance(row, dict) or row.get("source") != RESET_OBSERVATORY_URL:
+            return None
+        if _reset_age(row["updated_at"]) > 86400:
+            return None
+        return _checked_forecast(row["probability24h"], row["probability48h"],
+                                 row["updated_at"], True)
+    except (KeyError, ValueError, TypeError, OSError):
+        return None
+
+
+def _save_reset_cache(path: str, forecast: ResetForecast) -> None:
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(dict(asdict(forecast), source=RESET_OBSERVATORY_URL), f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 def _hermes_executable() -> str | None:
@@ -1396,7 +1507,7 @@ def build_feishu_reset_message(forecast: ResetForecast) -> str | None:
 
     lines = [
         "【Codex Reset Monitor 预测提醒】",
-        "来源：https://codexreset.org/（实验性预测，非官方确认）",
+        "来源：https://codex.gussuriworks.com/en（实验性预测，非官方确认）",
         f"触发：{'、'.join(horizons)} 重置概率超过 90%",
         f"24h 重置概率：{_format_feishu_probability(forecast.probability24h)}",
         f"48h 重置概率：{_format_feishu_probability(forecast.probability48h)}",
@@ -1458,8 +1569,9 @@ class ModelCard(tk.Frame):
         self.tone = tone
         self._on_click = on_click
         self._on_speed_click = on_speed_click
-        self._fast_enabled = False
-        self._compact = False
+        self._mode = "standard"
+        self._speed_options = ("standard",)
+        self._fast_speed = None
         self._aa_cost: float | None = None
         self._standard_metric: Metric | None = None
         self._fast_metric: Metric | None = None
@@ -1480,113 +1592,50 @@ class ModelCard(tk.Frame):
         # The card's direct children are managed by pack(), so disabling only
         # grid propagation does not enforce the requested preset dimensions.
         self.pack_propagate(False)
-        self.configure(width=232, height=112, cursor="hand2" if on_click else "arrow")
-
-        self._top = tk.Frame(self, bg=self._background, height=4)
-        self._top.pack(fill="x", side="top")
-        self._top.configure(bg=self._accent)
-
-        body = tk.Frame(self, bg=self._background)
-        body.pack(fill="both", expand=True, padx=6, pady=(3, 4))
-        self.body = body
-        body.grid_columnconfigure(0, weight=1)
-        body.grid_columnconfigure(1, weight=0, minsize=45)
-        body.grid_columnconfigure(2, weight=0, minsize=22)
-        body.grid_rowconfigure(0, minsize=18)
-
-        self.label_var = tk.StringVar(value=label)
+        self.configure(cursor="hand2" if on_click else "arrow")
+        self.rail = tk.Frame(self, bg=self._accent, width=4)
+        self.rail.pack(side="left", fill="y")
+        self.body = tk.Frame(self, bg=self._background)
+        self.body.pack(fill="both", expand=True)
+        self.header = tk.Frame(self.body, bg=self._background)
+        self.header.pack(fill="x", side="top")
+        self.data_row = tk.Frame(self.body, bg=self._background)
+        self.data_row.pack(fill="both", expand=True)
+        self.label_var = tk.StringVar(value=RELEASES[model][0].removeprefix("GPT-"))
         self.iq_var = tk.StringVar(value="—")
-        self.samples_var = tk.StringVar(value="—")
+        self.samples_var = tk.StringVar(value="AA")
         self.cost_var = tk.StringVar(value="$—")
         self.time_var = tk.StringVar(value="—")
-        self.benchmark_time_var = tk.StringVar(value="")
 
-        self.label_widget = tk.Label(
-            body,
-            textvariable=self.label_var,
-            bg=self._background,
-            fg=COLORS["text"],
-            font=("Segoe UI Semibold", 7),
-            anchor="w",
-        )
-        self.label_widget.grid(row=0, column=0, sticky="w")
-        self.samples_widget = tk.Label(
-            body,
-            textvariable=self.samples_var,
-            bg=self._background,
-            fg=self._accent,
-            font=("Segoe UI", 7, "bold"),
-            anchor="e",
-        )
-        self.samples_widget.grid(row=0, column=1, sticky="e")
+        def label(parent, color, **kwargs):
+            return tk.Label(parent, fg=color, bg=self._background, bd=0, highlightthickness=0,
+                            padx=0, pady=0, **kwargs)
 
-        # Draw the lightning glyph rather than relying on U+26A1 font
-        # fallback.  On some Windows font configurations that character is
-        # rendered as a tiny diagonal mark or a missing-glyph box.
-        self.speed_button = tk.Canvas(
-            body,
-            width=20,
-            height=20,
-            bg=self._background,
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            cursor="hand2",
-        )
-        self._speed_polygon = self.speed_button.create_polygon(
-            12, 1, 5, 10, 9, 10, 6, 19, 16, 8, 12, 8, 15, 1,
-            fill=COLORS["muted"],
-            outline="",
-        )
-        self.speed_button.bind(
-            "<Button-1>",
-            lambda _event: (self._toggle_fast(), "break")[1],
-            add="+",
-        )
-        self.speed_button.grid(row=0, column=2, sticky="ne", padx=(0, 1), pady=(0, 0))
-
-        self.iq_widget = tk.Label(
-            body,
-            textvariable=self.iq_var,
-            bg=self._background,
-            fg=self._accent,
-            font=("Segoe UI", 18, "bold"),
-            anchor="w",
-        )
-        self.iq_widget.grid(row=1, column=0, rowspan=2, sticky="sw", pady=(1, 8))
-
-        side = tk.Frame(body, bg=self._background)
-        side.grid(row=1, column=1, columnspan=2, rowspan=2, sticky="nsew", padx=(4, 0))
-        self.side = side
-        self.cost_caption = tk.Label(
-            side, text="测评均价", bg=self._background,
-            fg=COLORS["muted"], font=("Segoe UI", -10),
-            anchor="e", padx=0, pady=0,
-        )
-        self.cost_caption.pack(fill="x")
-        self.cost_widget = tk.Label(
-            side,
-            textvariable=self.cost_var,
-            bg=self._background,
-            fg=self._accent,
-            font=("Segoe UI Semibold", 11),
-            anchor="e",
-        )
-        self.cost_widget.pack(fill="x")
-        self.time_widget = tk.Label(
-            side,
-            textvariable=self.time_var,
-            bg=self._background,
-            fg=COLORS["text"],
-            font=("Segoe UI", 10),
-            anchor="e",
-        )
-        self.time_widget.pack(fill="x", pady=(4, 0))
-        self.benchmark_time_widget = tk.Label(
-            body, textvariable=self.benchmark_time_var, bg=self._background,
-            fg=COLORS["muted"], font=("Segoe UI", -9), anchor="w", padx=0, pady=0,
-        )
-        self.benchmark_time_widget.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 0))
+        self.label_widget = label(self.header, COLORS["text"], textvariable=self.label_var)
+        self.label_widget.pack(side="left")
+        self.effort_widget = label(self.header, self._accent, text=effort.upper())
+        self.effort_widget.pack(side="left")
+        self.speed_button = tk.Canvas(self.header, bg=self._background, relief="flat",
+                                      bd=0, highlightthickness=0, cursor="hand2")
+        self._speed_polygon = self.speed_button.create_polygon(0, 0, 0, 0, 0, 0,
+                                                              fill=COLORS["muted"], outline="")
+        self.speed_button.bind("<Button-1>", lambda _event: (self._toggle_fast(), "break")[1], add="+")
+        self.speed_button.pack(side="right")
+        self.samples_widget = label(self.header, COLORS["muted"], textvariable=self.samples_var)
+        self.samples_widget.pack(side="right")
+        self.iq_widget = label(self.data_row, self._accent, textvariable=self.iq_var, anchor="w")
+        self.iq_widget.pack(side="left")
+        self.side = tk.Frame(self.data_row, bg=self._background)
+        self.side.pack(side="right", fill="y")
+        self.side.grid_rowconfigure((0, 1), weight=1, uniform="line")
+        self.cost_caption = label(self.side, COLORS["muted"], text="成本/题")
+        self.time_caption = label(self.side, COLORS["muted"], text="耗时/题")
+        self.cost_widget = label(self.side, COLORS["text"], textvariable=self.cost_var)
+        self.time_widget = label(self.side, COLORS["text"], textvariable=self.time_var)
+        self.cost_caption.grid(row=0, column=0, sticky="w")
+        self.time_caption.grid(row=1, column=0, sticky="w")
+        self.cost_widget.grid(row=0, column=1, sticky="e")
+        self.time_widget.grid(row=1, column=1, sticky="e")
 
         if on_click is not None:
             self._bind_click_recursive(self)
@@ -1614,19 +1663,24 @@ class ModelCard(tk.Frame):
         return "break"
 
     def _toggle_fast(self) -> None:
-        self._fast_enabled = not self._fast_enabled
-        self._set_speed_color(COLORS["error"] if self._fast_enabled else COLORS["muted"])
+        self._mode = self._speed_options[(self._speed_options.index(self._mode) + 1) % len(self._speed_options)]
         self._refresh_display()
-        # This control is deliberately display-only.  The user can preview
-        # the Fast/Standard estimate first, then click elsewhere on the card
-        # to apply that mode to Codex.  That prevents an accidental lightning
-        # click from changing the active conversation model.
 
     def _speed_hover_on(self, _event: tk.Event) -> None:
-        self._set_speed_color(COLORS["error"] if self._fast_enabled else self._accent)
+        self._set_speed_color(self._accent)
 
     def _speed_hover_off(self, _event: tk.Event) -> None:
-        self._set_speed_color(COLORS["error"] if self._fast_enabled else COLORS["muted"])
+        self._set_speed_color(self._mode_color())
+
+    def _mode_color(self):
+        return {"fast": "#61e4ca", "ultrafast": "#ff91cd"}.get(self._mode, COLORS["muted"])
+
+    def preview(self, mode):
+        price, speed, included = speed_rates(self.model, mode, self._fast_speed)
+        metric = self._standard_metric
+        cost = metric.cost * price if metric and metric.cost is not None and price else None
+        minutes = metric.minutes / speed if metric and metric.minutes is not None and speed else None
+        return cost, minutes
 
     def _set_speed_color(self, color: str) -> None:
         self.speed_button.itemconfigure(self._speed_polygon, fill=color)
@@ -1652,123 +1706,53 @@ class ModelCard(tk.Frame):
         self._refresh_display()
 
     def _refresh_display(self) -> None:
-        self.cost_caption.configure(text="AA成本/题")
         standard = self._standard_metric
-        # Source timestamps are retained internally but not shown in the UI.
-        self.benchmark_time_var.set("")
-        self.benchmark_time_widget.grid_remove()
-        rate = None if self._fast_enabled and standard is not None and standard.source == "aa" else self._aa_cost
-        multiplier = fast_cost_multiplier(self.model) if self._fast_enabled else 1.0
-        self.cost_var.set(("≈" if self._fast_enabled else "") + f"${rate * multiplier:.2f}" if rate is not None
-                          else "$—")
-        if standard is None:
-            self.iq_var.set("—")
-            self.time_var.set("—")
-            self._refresh_sample_indicator()
-            return
-        # AA's published Intelligence Index is not a Radar IQ aggregate.
-        # Legacy Radar helper behavior remains sample-gated for regression tests.
-        self.iq_var.set(("≈" if standard.estimated else "") + f"{standard.iq:.1f}" if is_iq_score_displayable(standard) else "—")
-        if self._fast_enabled:
-            metric = self._fast_metric
-            if metric is None:
-                self.time_var.set("—")
-                self._refresh_sample_indicator("快速无实测")
-                return
-            self.time_var.set("—" if metric.minutes is None else f"≈{metric.minutes:.1f} 分" if metric.estimated else f"{metric.minutes:.0f} 分钟")
-            self._refresh_sample_indicator("快速估算" if metric.estimated else "快速")
-        else:
-            metric = self._standard_metric
-            self.time_var.set("—" if metric.minutes is None else f"{metric.minutes:.1f} 分钟")
-            self._refresh_sample_indicator()
+        cost, minutes = self.preview(self._mode)
+        active = self._mode != "standard"
+        self._set_speed_color(self._mode_color())
+        self.cost_var.set("$" + f"{cost:.2f}" if cost is not None else "—")
+        self.time_var.set(f"{minutes:.1f} 分钟" if minutes is not None else "—")
+        self.cost_caption.configure(text="估价/题" if active else "成本/题")
+        self.time_caption.configure(text="耗时/题")
+        self.iq_var.set(f"{standard.iq:.1f}" if is_iq_score_displayable(standard) else "—")
+        self._refresh_sample_indicator()
+        if active:
+            self.samples_var.set(SPEED_NAMES[self._mode] + ("*" if standard and standard.stale else ""))
+            self.samples_widget.configure(fg=self._mode_color())
 
     def _refresh_sample_indicator(self, fast_label: str | None = None) -> None:
         standard = self._standard_metric
         below_iq_threshold = standard is not None and not metric_has_sufficient_samples(standard)
         if standard is None:
-            self.samples_var.set(fast_label or ("快速无实测" if self._fast_enabled else "无数据"))
+            self.samples_var.set("—")
         elif standard.source == "aa":
-            self.samples_var.set(("AA" if not self._fast_enabled else "AA·标准") + ("*" if standard.stale else ""))
+            self.samples_var.set("AA*" if standard.stale else "AA")
         elif standard.samples is None:
             self.samples_var.set("样本数未知")
         else:
             self.samples_var.set(f"N={standard.samples}")
         self.samples_widget.configure(fg=COLORS["warn"] if below_iq_threshold or (standard is not None and standard.stale) else COLORS["muted"])
-        if self._compact:
-            self.label_widget.grid_configure(column=0, columnspan=1, sticky="w", padx=0)
-            self.samples_widget.grid()
-            self.samples_widget.grid_configure(row=0, column=1, sticky="e")
-            self.label_widget.configure(font=("Segoe UI Semibold", -10))
-            self.samples_widget.configure(font=("Segoe UI", -9, "bold"))
-        else:
-            self.label_widget.grid_configure(column=0, columnspan=1, sticky="w", padx=0)
-            self.samples_widget.grid()
-            self.samples_widget.grid_configure(row=0, column=1, sticky="e")
-            self.label_widget.configure(font=("Segoe UI Semibold", -13))
-            self.samples_widget.configure(font=("Segoe UI", -13, "bold"))
 
     def set_size(self, width: int, height: int, scale: float) -> None:
-        compact = width < 232
-        self._compact = compact
-        side_width = 62
+        def sz(px):
+            return max(1, round(px * scale))
         self.configure(width=width, height=height)
-        self._top.configure(height=max(3, round(4 * scale)))
-        self.body.pack_configure(
-            padx=max(4, round(6 * scale)),
-            pady=(max(2, round(3 * scale)), max(3, round(4 * scale))),
-        )
-        self.body.grid_columnconfigure(0, weight=1, minsize=0)
-        speed_width = max(20, round(22 * scale))
-        self.body.grid_columnconfigure(1, weight=0, minsize=max(38, side_width - speed_width))
-        self.body.grid_columnconfigure(2, weight=0, minsize=speed_width)
-        self.side.grid_configure(padx=(max(3, round(4 * scale)), 0))
-        self.cost_caption.pack_configure(pady=0)
-        label_text = self._label_text
-        if compact and self.model in {SOL61_MODEL, "gpt-6-sol", "gpt-5.6-luna"}:
-            label_text = label_text.removeprefix("GPT-")
-        self.label_var.set(label_text)
-        if compact:
-            # Keep the sample badge visible beside the model name in compact
-            # layouts so every third-party score has context.
-            self.label_widget.grid_configure(column=0, columnspan=1, sticky="w", padx=0)
-            self.samples_widget.grid()
-            self.samples_widget.grid_configure(row=0, column=1, sticky="e")
-            self.samples_widget.configure(font=("Segoe UI", -9, "bold"))
-            self.label_widget.configure(font=("Segoe UI Semibold", -10))
-        else:
-            self.label_widget.grid_configure(column=0, columnspan=1, sticky="w", padx=0)
-            self.samples_widget.grid()
-            self.samples_widget.grid_configure(row=0, column=1, sticky="e")
-        self.label_widget.configure(
-            # Negative Tk font sizes are pixels, not points.  Compact cards
-            # have fixed pixel widths, so pixel fonts prevent Windows display
-            # scaling from making their contents overflow each card.
-            font=("Segoe UI Semibold", -10 if compact else -13),
-            wraplength=max(100, width - 34) if compact else max(92, width - side_width - 16),
-            height=1,
-            justify="left",
-            anchor="w",
-        )
-        self.samples_widget.configure(font=("Segoe UI", -9 if compact else -13, "bold"))
-        speed_size = max(18, round(20 * scale))
-        self.speed_button.configure(width=speed_size, height=speed_size)
-        self.iq_widget.configure(
-            font=("Segoe UI", -32 if compact else -34, "bold"),
-            anchor="w",
-        )
-        self.iq_widget.grid_configure(pady=(max(1, round(scale)), max(5, round(8 * scale))))
-        self.cost_widget.configure(
-            font=("Segoe UI Semibold", -18),
-            pady=0,
-            anchor="e",
-        )
-        self.time_widget.configure(
-            font=("Segoe UI", -17),
-            pady=0,
-            anchor="e",
-        )
-        self.time_widget.pack_configure(pady=(0, 0))
-        self.benchmark_time_widget.configure(font=("Segoe UI", -9 if compact else -10))
+        self.rail.configure(width=sz(4))
+        self.body.pack_configure(padx=(sz(8), sz(9)), pady=(sz(4), sz(3)))
+        self.label_widget.configure(font=("Segoe UI", -sz(19), "bold"))
+        self.effort_widget.configure(font=("Segoe UI", -sz(13 if self.effort=="persistent" else 16), "bold"))
+        self.effort_widget.pack_configure(padx=(sz(7),0))
+        self.samples_widget.configure(font=("Segoe UI Semibold", -sz(14)))
+        self.samples_widget.pack_configure(padx=(0,sz(3)))
+        self.speed_button.configure(width=sz(20), height=sz(22))
+        self.speed_button.coords(self._speed_polygon, *[sz(v) for v in
+                                  (10,2, 4,12, 9,12, 7,20, 16,9, 11,9, 14,2)])
+        self.iq_widget.configure(font=("Segoe UI", -sz(40), "bold"))
+        for caption in (self.cost_caption, self.time_caption):
+            caption.configure(font=("Microsoft YaHei UI", -sz(14)))
+        self.cost_widget.configure(font=("Segoe UI Semibold", -sz(19)))
+        self.time_widget.configure(font=("Microsoft YaHei UI", -sz(17)))
+        self.side.grid_columnconfigure(1, minsize=sz(83))
         self._refresh_display()
 
 
@@ -1798,6 +1782,13 @@ class OverlayApp:
         GA_ROOT = 2
         self._hwnd = int(Win32.user32.GetAncestor(tk_hwnd, GA_ROOT)) or tk_hwnd
         self._user_hidden = False
+        self._force_visible_until = 0.0
+        kernel = ctypes.windll.kernel32
+        kernel.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel.CreateEventW.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.ResetEvent.argtypes = [wintypes.HANDLE]
+        self._show_event = kernel.CreateEventW(None, False, False, 'Local\\CodexModelMonitorShow')
         self._codex_state = "missing"
         self._codex_hwnd: int | None = None
         self._codex_rect: tuple[int, int, int, int] | None = None
@@ -1810,10 +1801,18 @@ class OverlayApp:
         self._settings_window: tk.Toplevel | None = None
         self._size_preset = "tiny"
         self._layout_orientation = "horizontal"
-        self._selected_models = {f"{model}/{effort}" for model, effort, *_ in MODEL_SPECS}
+        self._selected_models = {
+            f"{model}/{effort}" for model, efforts in (
+                ("gpt-6-astra", ("low", "medium", "max")),
+                ("gpt-6-luna", ("high", "xhigh", "max")),
+                ("gpt-6.1-sol", STANDARD_TIERS),
+            ) for effort in efforts
+        }
         self._cached_metrics: dict[tuple[str, str], Metric] = {}
         self._cached_fast_radar: dict[str, FastRadarMetric] = {}
-        self._cached_reset_forecast: ResetForecast | None = None
+        self._reset_queue = queue.Queue()
+        self._reset_fetching = False
+        self._reset_error = None
         self._last_reset_alert_sent_at: float | None = None
         self._feishu_alert_pending = False
         self._feishu_alert_lock = threading.Lock()
@@ -1825,6 +1824,8 @@ class OverlayApp:
         self._drag_start: tuple[int, int, int, int] | None = None
         self._manual_offset: tuple[int, int] | None = None
         self._settings_path = _settings_file_path()
+        self._reset_cache_path = os.path.join(os.path.dirname(self._settings_path), "reset-observatory.json")
+        self._cached_reset_forecast = _load_reset_cache(self._reset_cache_path)
         self._settings_persistence_ready = False
         self._load_persisted_state()
         self._fallback_hotkey_down = False
@@ -1846,7 +1847,22 @@ class OverlayApp:
         self.root.withdraw()
         # Dispatch a fresh fetch during initialization, before any window
         # polling callbacks. Watchdog restarts follow the exact same path.
+        try:
+            cache_path = os.path.join(os.path.dirname(self._settings_path), 'aa-metrics-cache.json')
+            with open(cache_path, encoding='utf-8') as cache_file:
+                rows = json.load(cache_file)
+            cached = {}
+            for row in rows:
+                metric = Metric(**row)
+                key = (metric.model, metric.effort)
+                if metric.source == 'aa' and key in AA_COST_PAGES:
+                    cached[key] = replace(metric, stale=True)
+            if cached:
+                self._render_result(FetchResult(cached, None, datetime.now(timezone.utc), partial=True))
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
         self._schedule_fetch()
+        self.root.after(0, self._consume_reset)
         self.root.after(0, self._poll_codex)
         self.root.after(0, self._consume_fetch_results)
         self.root.after(HOTKEY_POLL_MS, self._poll_hotkey)
@@ -1889,12 +1905,13 @@ class OverlayApp:
                 if separator:
                     model = LEGACY_MODEL_ID_MIGRATIONS.get(model, model)
                     migrated_selected.add(f"{model}/{effort}")
-            valid = self._selected_models.intersection(migrated_selected)
+            available = {f"{model}/{effort}" for model, effort, *_ in MODEL_SPECS}
+            valid = available.intersection(migrated_selected)
             if any(isinstance(item, str) and item.partition("/")[0] == "gpt-5.6-sol" for item in selected):
                 valid.update(f"{SOL61_MODEL}/{effort}" for effort in SOL61_EFFORTS)
             if valid:
                 self._selected_models = valid
-        if isinstance(orientation_value, str) and orientation_value in {"horizontal", "vertical"}:
+        if isinstance(orientation_value, str) and orientation_value in {"horizontal", "vertical", "titlebar"}:
             self._layout_orientation = orientation_value
 
         offset_value = payload.get("manual_offset", payload.get("offset"))
@@ -1920,7 +1937,7 @@ class OverlayApp:
             size_value = getattr(self, "_size_preset", "tiny")
             size_preset = size_value if isinstance(size_value, str) and size_value in SIZE_PRESETS else "tiny"
             orientation_value = getattr(self, "_layout_orientation", "horizontal")
-            orientation = orientation_value if isinstance(orientation_value, str) and orientation_value in {"horizontal", "vertical"} else "horizontal"
+            orientation = orientation_value if isinstance(orientation_value, str) and orientation_value in {"horizontal", "vertical", "titlebar"} else "horizontal"
             offset = self._valid_offset(getattr(self, "_manual_offset", None))
             payload = {
                 "schema": SETTINGS_SCHEMA,
@@ -1971,6 +1988,13 @@ class OverlayApp:
         )
         outer.pack(fill="both", expand=True)
         self.outer = outer
+        self.strip = tk.Canvas(self.root, bg="#191a1e", bd=0, highlightthickness=0, cursor="hand2")
+        self._strip_page = 0
+        self._strip_limits = None
+        self._strip_hit = []
+        self._strip_signature = None
+        self.strip.bind("<Button-1>", self._strip_click)
+        self.strip.bind("<MouseWheel>", lambda e: self._strip_scroll(-1 if e.delta > 0 else 1))
 
         # The title/status strip is intentionally omitted to keep the overlay
         # compact.  The footer remains a drag handle, while right-clicking
@@ -1980,7 +2004,7 @@ class OverlayApp:
         cards = tk.Frame(outer, bg=COLORS["window"])
         # Keep only a one-pixel breathing room below the cards; the footer
         # owns the remaining compact separator space.
-        cards.pack(fill="both", expand=True, padx=7, pady=(2, 1))
+        cards.pack(fill="both", expand=True, padx=2, pady=(2, 1))
         self.cards_frame = cards
         cards.configure(width=len(MODEL_SPECS) * 236, height=112 + 4)
         cards.grid_propagate(False)
@@ -1988,16 +2012,13 @@ class OverlayApp:
         for index in range(len(MODEL_SPECS)):
             cards.grid_columnconfigure(index, weight=1, minsize=232)
         self.cards: list[ModelCard] = []
+        catalog = speed_catalog()
         for index, spec in enumerate(MODEL_SPECS):
             model, effort, _label, _tone = spec
-            speed_callback = lambda enabled, model=model, effort=effort: self.switch_speed(model, effort, enabled)
-            card = ModelCard(cards, spec, None, speed_callback)
-            if model in {"gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"}:
-                # The card callback reads the lightning state at click time,
-                # so a normal card click follows the currently displayed mode.
-                card._on_click = lambda card=card: self.switch_codex(
-                    card.model, card.effort, card._fast_enabled
-                )
+            card = ModelCard(cards, spec, None)
+            card._speed_options, card._fast_speed = catalog.get(model, (("standard",), None))
+            if len(card._speed_options) > 1:
+                card._on_click = card._toggle_fast
                 card.configure(cursor="hand2")
                 card._bind_click_recursive(card)
                 card.bind("<Enter>", card._hover_on, add="+")
@@ -2058,10 +2079,10 @@ class OverlayApp:
         )
         next_label.pack(side="right", padx=(0, 10))
         self.next_label = next_label
-        settings_button = tk.Button(
+        settings_button = tk.Label(
             footer,
             text="⚙",
-            command=self._open_settings,
+            takefocus=True,
             bg=COLORS["panel_alt"],
             fg=COLORS["text"],
             activebackground=COLORS["border"],
@@ -2074,6 +2095,9 @@ class OverlayApp:
             highlightthickness=0,
             cursor="hand2",
         )
+        settings_button.bind("<Button-1>", lambda _event: self._open_settings())
+        settings_button.bind("<Return>", lambda _event: self._open_settings())
+        settings_button.bind("<space>", lambda _event: self._open_settings())
         settings_button.pack(side="right", padx=(0, 8))
         self.settings_button = settings_button
         self.hotkey_var = tk.StringVar(value="")
@@ -2101,124 +2125,79 @@ class OverlayApp:
         # geometry and footer font match the selected preset immediately.
         self._apply_size(self._size_preset)
 
+    def _position_panel(self, panel, width, height):
+        # Keep the entire panel alongside the overlay on the current screen.
+        left, top, right, bottom = self._work_area(self.root.winfo_rootx(), self.root.winfo_rooty())
+        x = self.root.winfo_rootx() + self.root.winfo_width() + 12
+        if x + width > right:
+            x = self.root.winfo_rootx() - width - 12
+        x = max(left, min(x, right - width))
+        y = max(top, min(self.root.winfo_rooty(), bottom - height - 8))
+        panel.geometry(f"{width}x{height}+{x}+{y}")
+
     def _open_settings(self) -> None:
         if self._settings_window is not None and self._settings_window.winfo_exists():
             self._settings_window.lift()
             return
-        window = tk.Toplevel(self.root)
-        self._settings_window = window
+        window = self._settings_window = tk.Toplevel(self.root)
         window.title("监控设置")
         window.configure(bg=COLORS["panel"])
         window.resizable(False, False)
         window.transient(self.root)
-        tk.Button(window, text="选择显示的模型…", command=self._open_model_selection,
-                  bg=COLORS["border"], fg=COLORS["text"], relief="flat").pack(fill="x", padx=14, pady=(12, 0))
-        tk.Label(
-            window,
-            text="版面大小",
-            bg=COLORS["panel"],
-            fg=COLORS["text"],
-            font=("Segoe UI Semibold", 10),
-        ).pack(anchor="w", padx=14, pady=(12, 6))
-        choice = tk.StringVar(value=self._size_preset)
-        for key, (_width, _height, label) in SIZE_PRESETS.items():
-            tk.Radiobutton(
-                window,
-                text=label,
-                value=key,
-                variable=choice,
-                command=lambda selected=key: self._apply_size(selected),
-                bg=COLORS["panel"],
-                fg=COLORS["text"],
-                selectcolor=COLORS["panel_alt"],
-                activebackground=COLORS["panel"],
-                activeforeground=COLORS["text"],
-                anchor="w",
-            ).pack(fill="x", padx=12, pady=2)
-        tk.Label(
-            window,
-            text="排列方式",
-            bg=COLORS["panel"],
-            fg=COLORS["text"],
-            font=("Segoe UI Semibold", 10),
-        ).pack(anchor="w", padx=14, pady=(12, 6))
-        layout_choice = tk.StringVar(value=self._layout_orientation)
-        for key, label in (("horizontal", "横向"), ("vertical", "竖向")):
-            tk.Radiobutton(
-                window,
-                text=label,
-                value=key,
-                variable=layout_choice,
-                command=lambda selected=key: self._apply_layout_orientation(selected),
-                bg=COLORS["panel"],
-                fg=COLORS["text"],
-                selectcolor=COLORS["panel_alt"],
-                activebackground=COLORS["panel"],
-                activeforeground=COLORS["text"],
-                anchor="w",
-            ).pack(fill="x", padx=12, pady=2)
-        tk.Label(
-            window,
-            text=(
-                "全部模型指标来自 Artificial Analysis 公开模型页，每10分钟抓取。\n"
-                "AA智力指数：第三方基准指数，不是 IQ，也不是 OpenAI 官方评分；与原 Radar 分数不可直接比较。\n"
-                "AA成本/题：Intelligence Index 每题加权美元成本，不是你的实际账单。\n"
-                "分钟：AA 每题加权解码时间，不含首 token 等待和其他开销，不是 Codex 整项任务耗时。\n"
-                "只读取精确模型和推理档位；AA 未提供的指标显示 —，不使用 Radar 或其他档位补值。\n"
-                "闪电模式没有 AA 独立实测成本和时间，显示 —；智力指数仍标注 AA·标准。\n"
-                "抓取时间不等于评测日期；AA 未公开日期时不会编造更新时间。\n\n"
-                "AA* 表示本轮抓取失败、保留上次 AA 值；404 未发布档位不以其他模型补值。\n\n"
-                f"飞书告警：{_feishu_configuration_status()}\n"
-                "重置源：codexreset.org；源检查超过2小时或解析失败不触发告警。\n"
-                "由 Hermes 发送到已配置的 Feishu 主页；"
-                "24h 或 48h 重置概率超过 90% 时通知（24 小时最多一条）。"
-            ),
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-            font=("Segoe UI", 9),
-            justify="left",
-            anchor="w",
-            wraplength=320,
-        ).pack(fill="x", padx=14, pady=(12, 0))
-        tk.Button(
-            window,
-            text="关闭",
-            command=window.destroy,
-            bg=COLORS["border"],
-            fg=COLORS["text"],
-            activebackground=COLORS["panel_alt"],
-            relief="flat",
-            bd=0,
-            padx=10,
-        ).pack(anchor="e", padx=12, pady=(8, 12))
-        window.protocol("WM_DELETE_WINDOW", window.destroy)
+        unit = self._card_size[0] / 252
+        px = lambda n: round(n * unit)
+        font = ("Microsoft YaHei UI", -px(16))
+        title = ("Microsoft YaHei UI", -px(17), "bold")
+        def button(parent, text, command):
+            return tk.Button(parent, text=text, command=command, font=font,
+                             bg=COLORS["border"], fg=COLORS["text"], padx=px(9), pady=px(5),
+                             activebackground="#3b5277", activeforeground="white",
+                             cursor="hand2", relief="flat", bd=0)
+        def choices(label, options, active, callback):
+            tk.Label(window, text=label, bg=COLORS["panel"], fg=COLORS["text"],
+                     font=title).pack(anchor="w", padx=px(14), pady=(px(12), px(6)))
+            row = tk.Frame(window, bg=COLORS["panel"])
+            row.pack(fill="x", padx=px(12))
+            row.choice = tk.StringVar(value=active)
+            for value, name in options:
+                tk.Radiobutton(row, text=name, variable=row.choice, value=value, indicatoron=False,
+                               command=lambda k=value: callback(k), font=font, relief="flat",
+                               bd=0, bg=COLORS["border"], fg=COLORS["text"], selectcolor="#405d93",
+                               activebackground="#3b5277", activeforeground="white", cursor="hand2",
+                               padx=px(8), pady=px(6)).pack(side="left", fill="x", expand=True, padx=px(2))
+        choices("字号与卡片大小", [(k, v[2]) for k, v in SIZE_PRESETS.items()], self._size_preset, self._apply_size)
+        choices("排列方式", [("titlebar", "顶部横条"), ("vertical", "竖向"), ("horizontal", "横向")],
+                self._layout_orientation, self._apply_layout_orientation)
+        button(window, "选择显示的模型…", self._open_model_selection).pack(
+            fill="x", padx=px(14), pady=px(14))
+        tk.Label(window, text=(
+            "AA 是 Artificial Analysis 智力指数。每题成本和解码耗时是评测均值，与实际账单和任务时长不同。\n\n"
+            "每 10 分钟刷新。* 表示缓存或数据延迟，— 表示暂无该档位的实测值。点击卡片循环预览标准、加速和可用的超快模式。加速费用和耗时为估算，超快按速度上限折算。右键查看速度与费用详情。\n\n"
+            "全局重置概率来自 Codex Reset Observatory。右键可查看来源时间。\n"
+            f"飞书告警  {_feishu_configuration_status()}"),
+            bg=COLORS["panel"], fg=COLORS["muted"], justify="left",
+            wraplength=px(354), font=("Microsoft YaHei UI", -px(14))).pack(anchor="w", padx=px(14))
+        button(window, "完成", window.destroy).pack(anchor="e", padx=px(14), pady=px(12))
         window.update_idletasks()
-        x = self.root.winfo_rootx() + self.root.winfo_width() - window.winfo_width()
-        y = self.root.winfo_rooty() + self.root.winfo_height() + 4
-        window.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self._position_panel(window, window.winfo_reqwidth(), window.winfo_reqheight())
 
     def _apply_size(self, preset: str, *, persist: bool = True) -> None:
-        width, height, _label = SIZE_PRESETS[preset]
-        scale = width / 232
+        width, height = self._card_size = overlay_dimensions(preset, self.root.winfo_fpixels("1i"))
+        scale = width / 252
         self._size_preset = preset
         for card in self.cards:
             card.set_size(width, height, scale)
+        self._strip_page = 0
+        self._strip_signature = None
+        if self._layout_orientation == "titlebar":
+            self.outer.pack_forget()
+            self.strip.pack(fill="both", expand=True)
+        else:
+            self.strip.pack_forget()
+            self.root.geometry("")
+            self.outer.pack(fill="both", expand=True)
         self._apply_layout(width, height)
-        # Keep footer text in fixed pixels and scale it with the selected
-        # preset.  The compact choices deliberately stay close to the cards'
-        # fixed 13px title instead of shrinking to the old 9px tiny footer.
-        footer_font_size = -{
-            "tiny": 12,
-            "small": 12,
-            "standard": 13,
-        }.get(preset, max(11, min(13, round(13 * scale))))
-        self.status_label.configure(font=("Segoe UI", footer_font_size))
-        reset_font_size = -max(13, min(14, abs(footer_font_size) + 1))
-        self.reset_label.configure(font=("Segoe UI Semibold", reset_font_size))
-        self.next_label.configure(font=("Segoe UI Semibold", footer_font_size))
-        self.settings_button.configure(font=("Segoe UI Symbol", footer_font_size))
-        self.hotkey_label.configure(font=("Segoe UI", footer_font_size))
-        self._apply_footer_layout(footer_font_size)
+        self._apply_footer_layout(scale)
         if hasattr(self, "reset_var"):
             self._render_reset_forecast()
         self.root.update_idletasks()
@@ -2227,7 +2206,7 @@ class OverlayApp:
             self._save_persisted_state()
 
     def _apply_layout_orientation(self, orientation: str) -> None:
-        if orientation not in {"horizontal", "vertical"}:
+        if orientation not in {"horizontal", "vertical", "titlebar"}:
             return
         self._layout_orientation = orientation
         self._apply_size(self._size_preset, persist=False)
@@ -2236,11 +2215,14 @@ class OverlayApp:
 
     def _apply_layout(self, width: int, height: int) -> None:
         """Rebuild the card grid for the selected orientation and preset."""
+        if self._layout_orientation == "titlebar":
+            self._strip_signature = None
+            return
         visible_cards = [card for card in self.cards if f"{card.model}/{card.effort}" in self._selected_models]
         card_count = len(visible_cards)
         for card in self.cards:
             card.grid_remove()
-        card_spacing = 2 * 2  # each card keeps padx=2 and pady=2
+        card_spacing = 4
 
         # Clear both axes before configuring the active one.  Tk retains row
         # and column minsize values after a widget moves, so leaving the old
@@ -2250,32 +2232,27 @@ class OverlayApp:
             self.cards_frame.grid_rowconfigure(index, minsize=0, weight=0)
             self.cards_frame.grid_columnconfigure(index, minsize=0, weight=0)
 
-        if self._layout_orientation == "vertical":
-            # Wrap long vertical lists into another column before the footer
-            # goes offscreen; selection never makes settings unreachable.
-            rows = min(card_count, max(1, (self.root.winfo_screenheight() - 100) // (height + card_spacing)))
+        vertical = self._layout_orientation == "vertical"
+        left, top, right, bottom = self._work_area(self.root.winfo_rootx(), self.root.winfo_rooty())
+        if vertical:
+            space = bottom - top - round(55 * width / 252) - 96
+            rows = min(card_count, max(1, space // (height + card_spacing)))
             columns = math.ceil(card_count / rows)
-            frame_width = columns * (width + card_spacing)
-            frame_height = rows * height + max(0, rows - 1) * card_spacing
-            self.cards_frame.configure(width=frame_width, height=frame_height)
-            self.cards_frame.grid_columnconfigure(0, minsize=width, weight=0)
-            for index, card in enumerate(visible_cards):
-                row, column = index % rows, index // rows
-                self.cards_frame.grid_rowconfigure(row, minsize=height, weight=1)
-                self.cards_frame.grid_columnconfigure(column, minsize=width, weight=0)
-                card.grid(row=row, column=column)
+            rows = math.ceil(card_count / columns)
         else:
-            frame_width = card_count * width + max(0, card_count - 1) * card_spacing
-            frame_height = height + card_spacing
-            self.cards_frame.configure(width=frame_width, height=frame_height)
-            self.cards_frame.grid_rowconfigure(0, minsize=height, weight=0)
-            for index, card in enumerate(visible_cards):
-                self.cards_frame.grid_columnconfigure(index, minsize=width, weight=1)
-                card.grid(row=0, column=index)
+            columns = min(card_count, max(1, (right - left - 30) // (width + card_spacing)))
+            rows = math.ceil(card_count / columns)
+            columns = math.ceil(card_count / rows)
+        self.cards_frame.configure(width=columns * (width + card_spacing), height=rows * (height + card_spacing))
+        for index, card in enumerate(visible_cards):
+            row, column = (index % rows, index // rows) if vertical else divmod(index, columns)
+            card.grid(row=row, column=column, padx=2, pady=2, sticky="nsew")
 
     def _open_model_selection(self) -> None:
         window = tk.Toplevel(self.root)
         window.title("选择显示的模型")
+        unit = self._card_size[0] / 252
+        px = lambda n: round(n * unit)
         window.configure(bg=COLORS["panel"])
         window.transient(self.root)
         window.resizable(True, True)
@@ -2307,7 +2284,7 @@ class OverlayApp:
             choices[key] = value
             checkbox = tk.Checkbutton(options, text=label, variable=value, bg=COLORS["panel"],
                            fg=COLORS["text"], selectcolor=COLORS["panel_alt"],
-                           font=("Segoe UI", -14))
+                           font=("Segoe UI Semibold", -px(16)))
             checkbox.grid(row=index // 2, column=index % 2, sticky="w", padx=12, pady=4)
             checkbox.bind("<MouseWheel>", scroll_choices)
         controls = tk.Frame(window, bg=COLORS["panel"])
@@ -2315,7 +2292,7 @@ class OverlayApp:
         controls.grid_columnconfigure(0, weight=1)
         note = tk.StringVar(value="至少选择一个；应用后自动保存，仍按智力降序排列。")
         tk.Label(controls, textvariable=note, bg=COLORS["panel"], fg=COLORS["muted"],
-                 font=("Segoe UI", -12), wraplength=500).grid(row=0, column=0, sticky="w", pady=(0, 8))
+                 font=("Microsoft YaHei UI", -px(14)), wraplength=px(495)).grid(row=0, column=0, sticky="w", pady=(0, 8))
         def apply():
             selected = {key for key, value in choices.items() if value.get()}
             if not selected:
@@ -2325,14 +2302,14 @@ class OverlayApp:
             self._apply_size(self._size_preset)
             window.destroy()
         tk.Button(controls, text="应用并保存", command=apply,
-                  font=("Segoe UI Semibold", -14), padx=18, pady=6).grid(row=1, column=0, sticky="e")
+                  font=("Microsoft YaHei UI", -px(16)), padx=18, pady=6).grid(row=1, column=0, sticky="e")
         window.update_idletasks()
-        width = max(560, options.winfo_reqwidth() + 52)
-        height = min(760, max(480, options.winfo_reqheight() + controls.winfo_reqheight() + 48))
+        width = max(px(520), options.winfo_reqwidth() + px(62))
+        height = min(self.root.winfo_screenheight() - 200, px(790), options.winfo_reqheight() + controls.winfo_reqheight() + 48)
         window.minsize(min(width, 520), 260)
-        window.geometry(f"{width}x{height}")
+        self._position_panel(window, width, height)
 
-    def _apply_footer_layout(self, footer_font_size: int) -> None:
+    def _apply_footer_layout(self, scale: float) -> None:
         """Lay out footer controls without allowing narrow vertical cards to overlap."""
         widgets = (
             self.status_label,
@@ -2352,78 +2329,76 @@ class OverlayApp:
         for index in range(3):
             self.footer.grid_rowconfigure(index, minsize=0, weight=0)
 
-        if self._layout_orientation == "vertical":
-            # A compact first row keeps the complete status/timestamp visible;
-            # the second row reserves independent space for the two actions.
-            # A two-row footer can use a little more height than the
-            # horizontal strip while still remaining substantially tighter
-            # than the old 40px / 7px layout.  Cap at 12px so standard
-            # vertical cards remain compact after increasing the horizontal
-            # footer to 13px.
-            vertical_font_size = -max(11, min(12, abs(footer_font_size) - 1))
-            self.status_label.configure(font=("Segoe UI", vertical_font_size))
-            vertical_reset_font_size = -max(12, min(13, abs(vertical_font_size) + 1))
-            self.reset_label.configure(font=("Segoe UI Semibold", vertical_reset_font_size))
-            self.next_label.configure(font=("Segoe UI Semibold", vertical_font_size))
-            self.settings_button.configure(font=("Segoe UI Symbol", vertical_font_size))
-            self.hotkey_label.configure(font=("Segoe UI", vertical_font_size))
-            # Reserve just enough row height for the selected pixel font and
-            # button glyph.  Explicit row sizes prevent clipping while
-            # eliminating the old 18px/22px vertical blank space.
-            row0_height = 17 if abs(vertical_font_size) == 11 else 18
-            row1_height = 19 if abs(vertical_font_size) == 11 else 20
-            self.footer.configure(height=row0_height + row1_height)
-            self.footer.grid_columnconfigure(0, weight=1)
-            self.footer.grid_columnconfigure(1, weight=0)
-            self.footer.grid_columnconfigure(2, weight=0)
-            self.footer.grid_rowconfigure(0, minsize=row0_height, weight=0)
-            self.footer.grid_rowconfigure(1, minsize=row1_height, weight=0)
-            self.status_label.grid(
-                row=0,
-                column=0,
-                columnspan=3,
-                sticky="ew",
-                padx=(6, 6),
-                pady=0,
-            )
-            self.reset_label.grid(
-                row=1,
-                column=0,
-                sticky="w",
-                padx=(6, 4),
-                pady=0,
-            )
-            self.settings_button.grid(
-                row=1,
-                column=1,
-                sticky="e",
-                padx=(0, 4),
-                pady=0,
-            )
-            self.next_label.grid(
-                row=1,
-                column=2,
-                sticky="e",
-                padx=(0, 6),
-                pady=0,
-            )
-            # Keep the global hotkey functional while omitting its long hint
-            # from the narrow vertical footer.
-            self.hotkey_label.grid_forget()
-            return
-
-        self.footer.configure(height=22)
+        def size(px):
+            return max(1, round(px * scale))
+        self.status_label.configure(font=("Microsoft YaHei UI", -size(13)))
+        self.reset_label.configure(font=("Microsoft YaHei UI", -size(15), "bold"))
+        self.next_label.configure(font=("Microsoft YaHei UI", -size(13)))
+        self.settings_button.configure(font=("Segoe UI Symbol", -size(17)), padx=0, pady=0)
+        self.hotkey_label.configure(font=("Segoe UI Semibold", -size(13)))
+        pad = size(9)
         self.footer.grid_columnconfigure(0, weight=1)
-        self.footer.grid_rowconfigure(0, minsize=22, weight=0)
-        self.status_label.grid(row=0, column=0, sticky="w", padx=(10, 0), pady=0)
-        self.reset_label.grid(row=0, column=1, sticky="w", padx=(12, 0), pady=0)
-        self.hotkey_label.grid(row=0, column=2, sticky="e", padx=(0, 14), pady=0)
-        self.settings_button.grid(row=0, column=3, sticky="e", padx=(0, 8), pady=0)
-        self.next_label.grid(row=0, column=4, sticky="e", padx=(0, 10), pady=0)
+        if self._layout_orientation == "vertical" or len(self._selected_models) < 3:
+            self.footer.configure(height=size(55))
+            self.footer.grid_rowconfigure(0, minsize=size(27))
+            self.footer.grid_rowconfigure(1, minsize=size(26))
+            self.reset_label.grid(row=0, column=0, columnspan=3, sticky="w", padx=(pad, 0))
+            self.status_label.grid(row=1, column=0, sticky="ew", padx=(pad, 0))
+            self.next_label.grid(row=1, column=1, sticky="e", padx=(0, pad))
+            self.settings_button.grid(row=1, column=2, sticky="e", padx=(0, pad))
+        else:
+            self.footer.configure(height=size(33))
+            self.footer.grid_rowconfigure(0, minsize=size(33))
+            for col, widget in enumerate(widgets):
+                widget.grid(row=0, column=col, sticky="ew" if col == 0 else "e", padx=pad)
+
+    def _reset_details(self) -> None:
+        forecast = self._cached_reset_forecast
+        details = "暂无可用的预测"
+        if forecast is not None and _reset_age(forecast.updated_at) <= 86400:
+            when = datetime.fromisoformat(forecast.updated_at.replace("Z", "+00:00")).astimezone()
+            details = (f"未来 24 小时  {forecast.probability24h:.1%}     48 小时  {forecast.probability48h:.1%}\n"
+                       f"来源检查时间  {when:%Y-%m-%d %H:%M %Z}")
+        messagebox.showinfo("全局额度重置预测", f"{details}\n\n第三方估算，与个人周额度重置时间无关。\n"
+                            f"* 表示缓存或来源延迟，超过 24 小时停止显示。\n{RESET_OBSERVATORY_URL}", parent=self.root)
+
+    def _speed_details(self, card):
+        lines = [card.label, ""]
+        for mode in card._speed_options:
+            cost, minutes = card.preview(mode)
+            usd = "—" if cost is None else "$" + f"{cost:.2f}"
+            duration = "—" if minutes is None else f"{minutes:.1f} 分钟"
+            lines.append(f"{SPEED_NAMES[mode]}     每题 {usd}     耗时 {duration}")
+        lines.extend(["", "加速和超快的费用与耗时根据 AA 标准档估算，超快按速度上限折算。"])
+        messagebox.showinfo("速度与费用", "\n".join(lines), parent=self.root)
 
     def _context_menu(self, event: tk.Event) -> None:
         menu = tk.Menu(self.root, tearoff=False, bg=COLORS["panel"], fg=COLORS["text"], activebackground=COLORS["border"], activeforeground=COLORS["text"])
+        card = event.widget
+        if card is self.strip:
+            card = next((c for a,b,c in self._strip_hit if a <= event.x < b), None)
+        else:
+            while card is not None and not isinstance(card, ModelCard):
+                card = getattr(card, "master", None)
+        if isinstance(card, ModelCard):
+            menu.add_command(label="速度与费用详情…", command=lambda: self._speed_details(card))
+            if card.model in SWITCHABLE_MODELS and card._mode != "ultrafast" and card.effort not in {"ultra", "persistent"}:
+                menu.add_command(label=f"切换聊天到 {card.label} · {SPEED_NAMES[card._mode]}",
+                                 command=lambda: self.switch_codex(card.model, card.effort, card._mode == "fast"))
+            menu.add_separator()
+        sizes = tk.Menu(menu, tearoff=False, bg=COLORS["panel"], fg=COLORS["text"])
+        for key, (_, _, title) in SIZE_PRESETS.items():
+            sizes.add_command(label=("✓  " if key == self._size_preset else "    ") + title,
+                              command=lambda k=key: self._apply_size(k))
+        layouts = tk.Menu(menu, tearoff=False, bg=COLORS["panel"], fg=COLORS["text"])
+        for key, title in (("titlebar", "顶部横条"), ("vertical", "竖向卡片"), ("horizontal", "横向卡片")):
+            layouts.add_command(label=("✓  " if key == self._layout_orientation else "    ") + title,
+                                command=lambda k=key: self._apply_layout_orientation(k))
+        menu.add_cascade(label="排列方式", menu=layouts)
+        menu.add_cascade(label="字号与卡片大小", menu=sizes)
+        menu.add_command(label="选择显示的模型…", command=self._open_model_selection)
         menu.add_command(label="GPT-6.1 Sol 官方信息", command=lambda: messagebox.showinfo("GPT-6.1 Sol", SOL61_INFO, parent=self.root))
+        menu.add_command(label="全局额度重置预测…", command=self._reset_details)
         menu.add_command(label="立即刷新", command=self.refresh_now)
         menu.add_command(label="隐藏监控", command=self.user_hide)
         menu.add_separator()
@@ -2468,21 +2443,26 @@ class OverlayApp:
             self._save_persisted_state()
         return "break"
 
+    @staticmethod
+    def _work_area(x, y):
+        class MonitorInfo(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT),
+                        ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+        info = MonitorInfo()
+        info.size = ctypes.sizeof(info)
+        nearest = Win32.user32.MonitorFromPoint
+        nearest.argtypes = [wintypes.POINT, wintypes.DWORD]
+        nearest.restype = wintypes.HANDLE
+        get_info = Win32.user32.GetMonitorInfoW
+        get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(MonitorInfo)]
+        if get_info(nearest(wintypes.POINT(x, y), 2), ctypes.byref(info)):
+            r = info.work
+            return r.left, r.top, r.right, r.bottom
+        return 0, 0, Win32.user32.GetSystemMetrics(0), Win32.user32.GetSystemMetrics(1)
+
     def _clamp_position(self, x: int, y: int) -> tuple[int, int]:
         self.root.update_idletasks()
-        # Clamp against the complete virtual desktop, not only the primary
-        # monitor.  The latter made the overlay stop at x=0..primary_width
-        # while Codex continued moving onto a second monitor.
-        SM_XVIRTUALSCREEN = 76
-        SM_YVIRTUALSCREEN = 77
-        SM_CXVIRTUALSCREEN = 78
-        SM_CYVIRTUALSCREEN = 79
-        screen_left = int(Win32.user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
-        screen_top = int(Win32.user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
-        screen_w = int(Win32.user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
-        screen_h = int(Win32.user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
-        screen_right = screen_left + screen_w
-        screen_bottom = screen_top + screen_h
+        screen_left, screen_top, screen_right, screen_bottom = self._work_area(x, y)
         width = max(self.root.winfo_reqwidth(), self.root.winfo_width())
         height = max(self.root.winfo_reqheight(), self.root.winfo_height())
         return (
@@ -2490,7 +2470,161 @@ class OverlayApp:
             max(screen_top, min(int(y), screen_bottom - height - 8)),
         )
 
+    def _strip_scroll(self, delta):
+        self._strip_page = (self._strip_page + delta) % max(1, self._strip_pages)
+        self._draw_strip()
+
+    def _strip_click(self, event):
+        for x0, x1, action in self._strip_hit:
+            if x0 <= event.x < x1:
+                if action == "settings":
+                    self._open_settings()
+                elif action == "reset":
+                    self._reset_details()
+                elif action == "more":
+                    self._strip_scroll(1)
+                elif action._on_click:
+                    action._on_click()
+                    self._strip_signature = None
+                    self._draw_strip()
+                return "break"
+
+    def _layout_strip(self, rect):
+        # Coordinates are fractions of the supplied 3840px reference title bar.
+        # Leave the app menus, performance overlay and system buttons clear.
+        left, top, right, bottom = rect or (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        dpi = self.root.winfo_fpixels("1i") / 96
+        width = max(1, right - left)
+        start = min(round(348 * dpi), round(width * 0.36))
+        stop = width - min(round(302 * dpi), round(width * 0.27))
+        available = max(1, stop - start)
+        h = max(22, round(21.4 * dpi))
+        x, y = left + start, top + round(10.15 * dpi)
+        limits = (x, y, available, h)
+        if self._strip_limits != limits or not self.strip.winfo_ismapped():
+            self._strip_limits = limits
+            self.strip.configure(width=available, height=h)
+            self.root.geometry(f"{available}x{h}+{x}+{y}")
+        self._draw_strip()
+
+    def _draw_strip(self):
+        if self._layout_orientation != "titlebar" or not self._strip_limits:
+            return
+        _, _, w, h = self._strip_limits
+        selected = [c for c in self.cards if f"{c.model}/{c.effort}" in self._selected_models]
+        # The countdown is the only value that changes every second.
+        signature = (self._strip_limits, self._strip_page, self._size_preset,
+                     self.status_var.get(), self.reset_var.get())
+        if signature == self._strip_signature:
+            self.strip.itemconfigure("countdown", text=self.next_var.get().split()[-1])
+            return
+        self._strip_signature = signature
+        self._strip_height = h
+        canvas = self.strip
+        canvas.delete("all")
+        self._strip_hit.clear()
+        unit = h / 64
+        factor = {"tiny": .85, "small": .93, "standard": 1.0, "large": 1.08}[self._size_preset]
+        def px(n):
+            return max(1, round(n * unit))
+        def label(x, y, value, size, color, available, anchor="w", family="Segoe UI Semibold", tags=()):
+            item = canvas.create_text(x, y, text=value, fill=color, anchor=anchor, tags=tags,
+                                      font=(family, -max(7,round(size * unit * factor))))
+            for pt in range(max(7, round(size * unit * factor))-1, 4, -1):
+                box = canvas.bbox(item)
+                if box[2]-box[0] <= available and box[1] >= 0 and box[3] <= h:
+                    break
+                canvas.itemconfigure(item, font=(family, -pt))
+            return item
+        # One row only. Paginate narrower windows and larger selections.
+        side = min(px(187), max(1, w // 3))
+        compact = side < px(156)
+        capacity = max(1, (w-side) // max(130,px(166)))
+        if len(selected) > capacity:
+            capacity = max(1, (w-side-px(46)) // max(130,px(166)))
+        self._strip_pages = max(1, math.ceil(len(selected) / capacity))
+        self._strip_page %= self._strip_pages
+        first = self._strip_page * capacity
+        page = selected[first:first+capacity]
+        end = w - side - (px(46) if self._strip_pages > 1 else 0)
+        slot = min(px(212), end / min(capacity, len(selected)))
+        y1, y2 = round(h * .258), round(h * .713)
+        for i, c in enumerate(page):
+            a, b = round(i*slot), round((i+1)*slot)
+            span = b - a
+            self._strip_hit.append((a,b,c))
+            def col(n):
+                return a + round(span*n/170)
+            def width(n):
+                return max(1, round(span*n/170))
+            # Two baselines and three numeric columns shared by all cards.
+            # Leave a fixed hit area for Fast, including on long tier names.
+            bg = {"purple":"#211d30", "gold":"#24211b"}.get(c.tone, c._background)
+            active = c._mode != "standard"
+            if active:
+                bg = "#102d30" if c._mode == "fast" else "#361e35"
+            canvas.create_rectangle(a,0,b-1,h,fill=bg,outline="")
+            canvas.create_rectangle(a,px(6),a+px(3),h-px(6),fill=c._accent,outline="")
+            level = {"medium":"MED", "persistent":"持久"}.get(c.effort, c.effort.upper())
+            name = c.label_var.get()
+            if c.samples_var.get().endswith("*"):
+                name += "*"
+            if active:
+                color = c._mode_color()
+                label(col(7),y1,name,17,"#f5f6fc",width(77),tags=("model",))
+                label(col(129),y1,level,14,c._accent,width(45),"e","Segoe UI Bold",("tier",))
+                label(col(164),y1,SPEED_NAMES[c._mode],15,color,width(32),"e","Microsoft YaHei UI",("mode",))
+            else:
+                label(col(8),y1,name,19,"#f5f6fc",width(87),tags=("model",))
+                label(col(146),y1,level,15,c._accent,width(51),"e","Segoe UI Bold",("tier",))
+                bolt = "#9197aa" if len(c._speed_options) > 1 else bg
+                canvas.create_polygon(*[coord for dx,dy in ((0,-8),(-5,1),(-1,1),(-3,8),(5,-2),(1,-2),(4,-8))
+                                        for coord in (b-px(12)+round(unit*dx),y1+round(unit*dy))],
+                                      fill=bolt,outline="")
+            score = c.iq_var.get()
+            cost = c.cost_var.get()
+            duration = c.time_var.get().replace(" 分钟", "分").replace(" 分","分")
+            label(col(8),y2,score,24,c._mode_color() if active else c._accent,width(50),family="Segoe UI Bold",tags=("score",))
+            label(col(105),y2,cost,18,"#f4f5fa",width(46),"e",tags=("cost",))
+            canvas.create_line(col(110),y2-px(7),col(110),y2+px(7),fill="#565765")
+            label(col(164),y2,duration,17,"#ccd1df",width(51),"e",tags=("duration",))
+        if self._strip_pages > 1:
+            x = w-side-px(46)
+            label(x+px(23),y1,f"{self._strip_page+1}/{self._strip_pages}",17,"#b6c7e3",px(44),"center")
+            label(x+px(23),y2,"›",27,"white",px(42),"center")
+            self._strip_hit.append((x,w-side,"more"))
+        x = w-side
+        canvas.create_rectangle(x,0,w,h,fill="#161b24",outline="")
+        canvas.create_line(x+1,px(6),x+1,h-px(6),fill="#495368")
+        self._strip_hit.extend([(x,w-px(22 if compact else 38),"reset"),
+                                (w-px(22 if compact else 38),w,"settings")])
+        forecast = self._cached_reset_forecast
+        if forecast and _reset_age(forecast.updated_at) <= 86400:
+            stale = "*" if self.reset_var.get().endswith("*") else ""
+            for y, period, value in ((y1,"24h",forecast.probability24h),(y2,"48h",forecast.probability48h)):
+                if compact:
+                    label(x+px(2),y,period+" "+self._format_reset_probability(value)+stale,18,
+                          "#ffce54" if not stale else "#bbc5d4",side-px(26))
+                else:
+                    label(x+px(9),y,period,18,"#c9d2e3",side*.21)
+                    label(x+round(side*.55),y,self._format_reset_probability(value)+stale,22,
+                          "#ffce54" if not stale else "#bbc5d4",side*.31,"e")
+        else:
+            label(x+px(6),y1,"重置预测",18,"#c9d2e3",side*.51)
+            label(x+px(6),y2,"更新中" if self._reset_fetching else "暂无",18,"#bbc5d4",side*.51)
+        if compact:
+            label(w-px(11),h//2,"⚙",18,"#dce5f4",px(20),"center","Segoe UI Symbol")
+        else:
+            canvas.create_line(x+round(side*.59),px(7),x+round(side*.59),h-px(7),fill="#364051")
+            label(x+round(side*.635),y1,"AA",16,"#b8c5da",side*.16)
+            label(w-px(19),y1,"⚙",22,"#dce5f4",px(34),"center","Segoe UI Symbol")
+            label(w-px(9),y2,self.next_var.get().split()[-1],18,"#e9eff9",side*.35,"e",tags=("countdown",))
+
     def _place_near_codex(self, rect: tuple[int, int, int, int] | None) -> None:
+        if self._layout_orientation == "titlebar":
+            self._layout_strip(rect)
+            return
+        self._strip_limits = None
         if self._dragging:
             return
         width = self.root.winfo_reqwidth()
@@ -2591,6 +2725,10 @@ class OverlayApp:
     def _poll_hotkey(self) -> None:
         if self._closed:
             return
+        if self._show_event and ctypes.windll.kernel32.WaitForSingleObject(self._show_event, 0) == 0:
+            self._user_hidden = False
+            self._force_visible_until = time.monotonic() + 15
+            self._set_visible(True, self._codex_rect)
         msg = wintypes.MSG()
         PM_REMOVE = 0x0001
         WM_HOTKEY = 0x0312
@@ -2604,12 +2742,12 @@ class OverlayApp:
 
     def switch_codex(self, model: str, effort: str, fast: bool = False) -> None:
         """Request a model/effort and optional speed change from a card."""
-        if model not in {"gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"}:
+        if model not in SWITCHABLE_MODELS:
             return
         if not self._switch_lock.acquire(blocking=False):
             self.status_var.set("正在切换，请稍候…")
             return
-        display = f"{ {'gpt-6-luna': 'GPT-6 Luna', 'gpt-6-astra': 'GPT-6 Astra'}.get(model, 'GPT-6.1 Sol')} {effort}"
+        display = f"{RELEASES[model][0]} {effort}"
         mode = "快速" if fast else "标准"
         self.status_var.set(f"正在切换到 {display}…")
         self.header_status_var.set(f"切换模型/速度中 · {mode}")
@@ -2622,7 +2760,7 @@ class OverlayApp:
 
     def switch_speed(self, model: str, effort: str, fast: bool) -> None:
         """Switch speed when the selected card maps to a Codex UIA tier."""
-        if model not in {"gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"}:
+        if model not in SWITCHABLE_MODELS:
             self.status_var.set("该模型暂无 Codex 自动切换")
             self.header_status_var.set("仅显示公开监控数据")
             return
@@ -2638,7 +2776,7 @@ class OverlayApp:
             time.sleep(0.25)
             uia = CodexUIA(hwnd)
             actual_effort, _speed = uia.switch_model(model, effort)
-            if actual_effort not in {"低", "中", "高", "极高", "最高", "超高"}:
+            if actual_effort != EFFORT_LABELS.get(effort):
                 raise RuntimeError(f"Codex 未返回有效推理档位：{actual_effort}")
             uia.switch_speed(fast)
         except Exception as exc:  # UI automation must never kill polling
@@ -2660,7 +2798,7 @@ class OverlayApp:
             self.status_var.set(f"切换失败：{error}")
             self.header_status_var.set("数据监控中")
         else:
-            display = f"{ {'gpt-6-luna': 'GPT-6 Luna', 'gpt-6-astra': 'GPT-6 Astra'}.get(model, 'GPT-6.1 Sol')} {effort}"
+            display = f"{RELEASES[model][0]} {effort}"
             mode = "快速" if fast else "标准"
             self.status_var.set(f"已切换到 {display} · {mode}")
             self.header_status_var.set("Codex 运行中 · 每 10 分钟刷新")
@@ -2719,7 +2857,7 @@ class OverlayApp:
             state = "minimized"
             self.header_status_var.set("Codex 已最小化")
             self._hide_overlay()
-        elif not self._codex_context_is_foreground(hwnd):
+        elif not self._codex_context_is_foreground(hwnd) and time.monotonic() >= self._force_visible_until:
             state = "background"
             self.header_status_var.set("Codex 位于后台")
             self._hide_overlay()
@@ -2738,33 +2876,48 @@ class OverlayApp:
         self.root.after(self.refresh_ms, self._schedule_fetch)
 
     def refresh_now(self) -> None:
+        if not self._reset_fetching:
+            self._reset_fetching = True
+            threading.Thread(target=self._reset_worker, daemon=True).start()
         if self._fetching:
             return
         self._fetching = True
         self._data_status_text = "正在刷新AA数据…"
         self.status_var.set(self._data_status_text)
-        threading.Thread(target=self._fetch_worker, daemon=True).start()
+        threading.Thread(target=self._fetch_worker, args=(tuple(self._selected_models),), daemon=True).start()
 
-    def _fetch_worker(self) -> None:
-        result = fetch_aa_metrics()
-        aa_costs = {key: metric.cost for key, metric in result.metrics.items() if metric.cost is not None}
+    def _fetch_worker(self, selected) -> None:
         try:
-            reset_forecast = fetch_reset_observatory()
-            reset_error = None
+            result = fetch_aa_metrics(self._queue.put, selected)
         except Exception as exc:
-            # Reset Observatory is supplementary.  Keep the last successful
-            # forecast in the UI when its public feed is temporarily down.
-            reset_forecast = None
-            reset_error = _format_error(exc)
-        self._queue.put(
-            replace(
-                result,
-                fast_metrics={},
-                reset_forecast=reset_forecast,
-                reset_error=reset_error,
-                aa_costs=aa_costs,
-            )
-        )
+            self._queue.put(FetchResult({}, None, datetime.now(timezone.utc), error=_format_error(exc)))
+            return
+        self._queue.put(result)
+
+    def _reset_worker(self) -> None:
+        try:
+            self._reset_queue.put((fetch_reset_observatory(), None))
+        except Exception as exc:
+            self._reset_queue.put((None, _format_error(exc)))
+
+    def _consume_reset(self) -> None:
+        if self._closed:
+            return
+        try:
+            forecast, self._reset_error = self._reset_queue.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            self._reset_fetching = False
+            if forecast is not None:
+                previous = self._cached_reset_forecast
+                if previous is None or _reset_age(forecast.updated_at) <= _reset_age(previous.updated_at):
+                    self._cached_reset_forecast = forecast
+                    _save_reset_cache(self._reset_cache_path, forecast)
+                else:
+                    self._reset_error = "来源未更新"
+            self._render_reset_forecast()
+        self.root.after(450, self._consume_reset)
 
     def _consume_fetch_results(self) -> None:
         if self._closed:
@@ -2774,7 +2927,8 @@ class OverlayApp:
                 result = self._queue.get_nowait()
                 self._last_result = result
                 self._last_fetch_monotonic = time.monotonic()
-                self._fetching = False
+                if not result.partial:
+                    self._fetching = False
                 self._render_result(result)
         except queue.Empty:
             pass
@@ -2782,6 +2936,8 @@ class OverlayApp:
         remaining = max(0, self._next_fetch_deadline - time.monotonic())
         minutes, seconds = divmod(int(remaining), 60)
         self.next_var.set(f"下次 {minutes:02d}:{seconds:02d}")
+        if self._layout_orientation == "titlebar":
+            self._draw_strip()
         self.root.after(250, self._consume_fetch_results)
 
     @staticmethod
@@ -2818,7 +2974,8 @@ class OverlayApp:
         # an explicitly estimated duration, not a measured end-to-end result.
         if standard.model == "gpt-6-astra":
             acceleration = 2.0
-        cost = standard.cost * fast_cost_multiplier(standard.model) if standard.cost is not None else None
+        multiplier = fast_cost_multiplier(standard.model)
+        cost = standard.cost * multiplier if standard.cost is not None and multiplier else None
         minutes = standard.minutes / acceleration if standard.minutes is not None and acceleration and acceleration > 0 else None
         return Metric(
             model=standard.model,
@@ -2890,35 +3047,28 @@ class OverlayApp:
             with self._feishu_alert_lock:
                 self._feishu_alert_pending = False
 
-    def _render_reset_forecast(self, error: str | None = None) -> None:
+    def _render_reset_forecast(self) -> None:
         """Render the cached Observatory probability without blanking on errors."""
         forecast = self._cached_reset_forecast
-        if forecast is None:
-            self.reset_var.set("重置数据 —" if error is None else "重置数据不可用")
+        error = self._reset_error
+        if forecast is None or _reset_age(forecast.updated_at) > 86400:
+            self.reset_var.set("重置预测获取中…" if not error and self._reset_fetching else "重置预测暂不可用")
             self.reset_label.configure(fg=COLORS["dim"])
             return
 
         p24 = self._format_reset_probability(forecast.probability24h)
         p48 = self._format_reset_probability(forecast.probability48h)
-        if self._layout_orientation == "vertical":
-            # Keep both horizons explicit while fitting beside the gear and
-            # next-refresh controls in the narrow vertical footer.
-            text = f"24h{p24} 48h{p48}"
-        else:
-            text = f"重置24h {p24} · 48h {p48}"
-        if forecast.stale or error:
+        text = f"重置   24h {p24}   ·   48h {p48}"
+        stale = forecast.stale or error or _reset_age(forecast.updated_at) > 7200
+        if stale:
             text += "*"
         self.reset_var.set(text)
-        self.reset_label.configure(fg=COLORS["dim"] if forecast.stale or error else COLORS["warn"])
+        self.reset_label.configure(fg=COLORS["dim"] if stale else COLORS["warn"])
 
     def _render_result(self, result: FetchResult) -> None:
         if result.fast_metrics:
             self._cached_fast_radar.update(result.fast_metrics)
-        if result.reset_forecast is not None:
-            self._cached_reset_forecast = result.reset_forecast
-            # Recovery heartbeat now owns notifications: probability arms
-            # monitoring; an observed quota increase triggers the message.
-        self._render_reset_forecast(result.reset_error)
+        self._render_reset_forecast()
         iq_by_card: dict[ModelCard, float | None] = {}
         stale_cards = 0
         for card in self.cards:
@@ -2927,11 +3077,15 @@ class OverlayApp:
             raw = result.metrics.get((model, effort))
             if raw is not None and not result.error:
                 self._cached_metrics[(model, effort)] = raw
-            if failed and raw is None:
+            if raw is None:
                 raw = self._cached_metrics.get((model, effort))
+                if failed and raw is not None:
+                    self._cached_metrics[(model, effort)] = replace(raw, stale=True)
             card._aa_cost = raw.cost if raw is not None and raw.source == "aa" else None
-            if raw is not None and failed:
-                stale_cards += 1
+            if raw is not None:
+                failed = failed or raw.stale
+                if failed and f"{model}/{effort}" in self._selected_models:
+                    stale_cards += 1
             metric = None
             if raw is not None:
                 metric = Metric(
@@ -2955,6 +3109,15 @@ class OverlayApp:
             card.set_fast_radar(self._cached_fast_radar.get(family) if family else None)
             iq_by_card[card] = metric.iq if is_iq_score_displayable(metric) else None
 
+        try:
+            cache_path = os.path.join(os.path.dirname(self._settings_path), 'aa-metrics-cache.json')
+            if self._cached_metrics:
+                temporary = cache_path + '.tmp'
+                with open(temporary, 'w', encoding='utf-8') as cache_file:
+                    json.dump([asdict(metric) for metric in self._cached_metrics.values()], cache_file)
+                os.replace(temporary, cache_path)
+        except OSError:
+            pass
         # Reorder the actual card objects, so their model-switch callbacks
         # remain attached to the correct model. Rows whose third-party IQ is
         # hidden stay in their original slots and never affect the ranking.
@@ -2963,7 +3126,7 @@ class OverlayApp:
             for index, (model, effort, _label, _tone) in enumerate(MODEL_SPECS)
         }
         self.cards = order_cards_by_visible_iq(self.cards, iq_by_card, original_order)
-        width, height, _label = SIZE_PRESETS[self._size_preset]
+        width, height = self._card_size
         self._apply_layout(width, height)
         self.root.update_idletasks()
         self._place_near_codex(self._codex_rect)
@@ -2972,10 +3135,10 @@ class OverlayApp:
             self.status_var.set(self._data_status_text)
             self.header_status_var.set("AA数据异常 · 无Radar回退")
         else:
-            self._data_status_text = "AA数据已更新"
+            self._data_status_text = "AA数据刷新中…" if result.partial else "AA数据已更新"
             if stale_cards:
                 self._data_status_text = f"AA数据 · {stale_cards}档旧值*"
-            elif any("HTTP Error 404" not in error for error in (result.metric_errors or {}).values()):
+            elif any(f"{m}/{e}" in self._selected_models for m, e in (result.metric_errors or {})):
                 self._data_status_text = "AA部分抓取失败"
             self.status_var.set(self._data_status_text)
 

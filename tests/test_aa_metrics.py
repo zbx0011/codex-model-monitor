@@ -41,6 +41,38 @@ def parse(content):
 
 
 class AAParserTests(unittest.TestCase):
+    def test_new_release_table_matches_effort_and_ignores_unrelated_rows(self):
+        import gzip
+        model = "gpt-6.3-astra"
+        keys = [(model, "max"), (model, "persistent"), (model, "high")]
+        maximum = row(slug="gpt-6-3-astra", name="GPT-6.3 Astra (Max)",
+                      release={"slug": "gpt-6-3-astra"}, creator={"slug": "openai"},
+                      effort={"slug": "max"}, intelligenceIndex=64, intelligenceIndexTimePerTask=None)
+        persistent = dict(maximum, slug="gpt-6-3-astra-persistent",
+                          name="GPT-6.3 Astra (Persistent)", effort={"slug":"persistent"},
+                          intelligenceIndex=63)
+        invalid = dict(maximum, slug="gpt-6-3-astra-high", name="GPT-6.3 Astra (High)")
+        fragment = json.dumps({"initialModels": [
+            dict(maximum, intelligenceIndex=90, creator={"slug": "other"}), invalid,
+            dict(persistent, intelligenceIndex=85, release={"slug":"gpt-6-2-astra"}),
+            persistent, maximum, row()]})
+        data = "".join("<script>self.__next_f.push(" + json.dumps([1, part]) + ")</script>"
+                       for part in (fragment[:100], fragment[100:]))
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def geturl(self): return "https://artificialanalysis.ai/models/gpt-6-3-astra"
+            def read(self): return gzip.compress(data.encode())
+        with patch.object(monitor, "AA_COST_PAGES", {k:monitor.AA_COST_PAGES[k] for k in keys}), \
+             patch.object(monitor.urllib.request, "urlopen", return_value=Response()) as opened:
+            result = monitor.fetch_aa_metrics()
+        self.assertEqual(opened.call_count, 1)
+        self.assertEqual(result.metrics[keys[0]].iq, 64)
+        self.assertIsNone(result.metrics[keys[0]].minutes)
+        self.assertEqual(result.metrics[keys[1]].iq, 63)
+        self.assertNotIn(keys[2], result.metrics)
+        self.assertIn(keys[2], result.metric_errors)
+
     def test_exact_fields_and_units(self):
         metric = parse(page(row()))
         self.assertEqual(metric.source, "aa")
@@ -119,10 +151,10 @@ class AAParserTests(unittest.TestCase):
         class Response:
             def __enter__(self): return self
             def __exit__(self, *args): pass
-            def geturl(self): return "https://artificialanalysis.ai/models/gpt-6-astra-xhigh"
+            def geturl(self): return "https://artificialanalysis.ai/models/gpt-6-astra"
             def read(self): return page(row()).encode()
         def open_page(request, timeout):
-            if request.full_url.endswith("gpt-6-astra-xhigh"):
+            if request.full_url.endswith("gpt-6-astra"):
                 return Response()
             raise OSError("404 fixture")
         with patch.object(monitor.urllib.request, "urlopen", open_page):
@@ -131,6 +163,22 @@ class AAParserTests(unittest.TestCase):
         self.assertIsNone(result.error)
         self.assertIsNone(result.observed_at)
         self.assertIsNotNone(result.fetched_at.tzinfo)
+
+    def test_progressive_result_reaches_ui_before_final_result(self):
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def geturl(self): return "https://artificialanalysis.ai/models/gpt-6-astra"
+            def read(self): return page(row()).encode()
+        key = ("gpt-6-astra", "xhigh")
+        updates = []
+        with patch.object(monitor, "AA_COST_PAGES", {key: monitor.AA_COST_PAGES[key]}), patch.object(monitor.urllib.request, "urlopen", return_value=Response()):
+            result = monitor.fetch_aa_metrics(updates.append)
+        self.assertEqual(len(updates), 1)
+        self.assertTrue(updates[0].partial)
+        self.assertIn(key, updates[0].metrics)
+        self.assertFalse(result.partial)
+        self.assertEqual(updates[0].metrics, result.metrics)
 
     @unittest.skipUnless(os.environ.get("AA_LIVE_TEST") == "1", "opt-in live check")
     def test_live_exact_tiers(self):
@@ -151,7 +199,7 @@ class AAParserTests(unittest.TestCase):
         class Response:
             def __enter__(self): return self
             def __exit__(self, *args): pass
-            def geturl(self): return "https://artificialanalysis.ai/models/gpt-6-astra-xhigh"
+            def geturl(self): return "https://artificialanalysis.ai/models/gpt-6-astra"
             def read(self): return page(row(name="GPT-6 Astra (Xhigh)")).encode()
         key = ("gpt-6-astra", "xhigh")
         with patch.object(monitor, "AA_COST_PAGES", {key: monitor.AA_COST_PAGES[key]}), \

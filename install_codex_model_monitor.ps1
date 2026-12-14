@@ -46,6 +46,16 @@ $shortcut.WindowStyle = 7
 $shortcut.Description = 'Codex AA model monitor supervisor (follows Codex lifecycle)'
 $shortcut.Save()
 
+$showPath = Join-Path $PSScriptRoot 'show_monitor.py'
+if (Test-Path -LiteralPath $showPath -PathType Leaf) {
+    $showShortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'Show Codex Model Monitor.lnk'
+    $showShortcut = $shell.CreateShortcut($showShortcutPath)
+    $showShortcut.TargetPath = $pythonw
+    $showShortcut.Arguments = '"' + $showPath + '"'
+    $showShortcut.WorkingDirectory = $PSScriptRoot
+    $showShortcut.Save()
+}
+
 Write-Host "Added startup shortcut: $shortcutPath"
 Write-Host 'The supervisor restarts the monitor after an unexpected exit; the overlay hides when Codex is minimized, closed, or behind another app.'
 Write-Host 'Toggle hotkey: Ctrl+Alt+M'

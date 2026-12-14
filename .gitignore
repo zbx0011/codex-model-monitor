@@ -9,3 +9,6 @@ settings.json
 *.png
 *.jpg
 *.lnk
+aa-metrics-cache.json
+reset-observatory.json
+*.bak

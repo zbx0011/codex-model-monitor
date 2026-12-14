@@ -29,7 +29,7 @@ if ($SourceDirectory) {
     Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $destination 'source')
     $source = Join-Path $destination 'source/codex-model-monitor-main'
 }
-foreach ($name in @('codex_model_monitor.py','codex_model_monitor_watchdog.py','requirements.txt','install_codex_model_monitor.ps1','uninstall_codex_model_monitor.ps1')) {
+foreach ($name in @('codex_model_monitor.py','codex_model_monitor_watchdog.py','show_monitor.py','requirements.txt','install_codex_model_monitor.ps1','uninstall_codex_model_monitor.ps1')) {
     Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $destination $name)
 }
 $venv = Join-Path $destination '.venv'
@@ -38,7 +38,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Creating the isolated Python environment faile
 $venvPython = Join-Path $venv 'Scripts/python.exe'
 & $venvPython -m pip install -r (Join-Path $destination 'requirements.txt')
 if ($LASTEXITCODE -ne 0) { throw 'Installing dependencies failed; startup was not changed.' }
-& $venvPython -m py_compile (Join-Path $destination 'codex_model_monitor.py') (Join-Path $destination 'codex_model_monitor_watchdog.py')
+& $venvPython -m py_compile (Join-Path $destination 'codex_model_monitor.py') (Join-Path $destination 'codex_model_monitor_watchdog.py') (Join-Path $destination 'show_monitor.py')
 if ($LASTEXITCODE -ne 0) { throw 'Source validation failed; startup was not changed.' }
 & $venvPython -c 'import tkinter, comtypes'
 if ($LASTEXITCODE -ne 0) { throw 'Dependency validation failed; startup was not changed.' }
